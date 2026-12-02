@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.monotask.weeder"
+    android:versionCode="2"
+    android:versionName="1.1">
+
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="com.monotask.quick.permission.SEND" />
+
+    <permission
+        android:name="com.monotask.weeder.permission.SEND"
+        android:protectionLevel="signature" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="除草器"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name="com.monotask.shell.MainActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="monotask.path"
+                android:value="weeder" />
+            <meta-data
+                android:name="monotask.port"
+                android:value="48766" />
+        </activity>
+
+        <provider
+            android:name="com.monotask.weeder.WeederProvider"
+            android:authorities="com.monotask.weeder.provider"
+            android:exported="true"
+            android:readPermission="com.monotask.weeder.permission.SEND"
+            android:writePermission="com.monotask.weeder.permission.SEND" />
+    </application>
+</manifest>

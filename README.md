@@ -4,28 +4,52 @@
 
 ## 当前版本
 
-**手机端测试版 1.0**
+| 平台 | 版本 | 下载 |
+| --- | --- | --- |
+| Windows 桌面端 | 1.2 测试版 | [desktop-v1.2](https://github.com/ATiprime/Monotask-To-Do/releases/tag/desktop-v1.2) |
+| Android 手机端 | 1.1 测试版 | [android-v1.1](https://github.com/ATiprime/Monotask-To-Do/releases/tag/android-v1.1) |
 
-- Android APK 下载：https://github.com/ATiprime/Monotask-To-Do/releases/tag/android-v1.0
 - 手机网页版入口：https://atiprime.github.io/Monotask-To-Do/
 - 快捷清单 PWA：https://atiprime.github.io/Monotask-To-Do/quick/
 - 除草器 PWA：https://atiprime.github.io/Monotask-To-Do/weeder/
+- 历史版本：[android-v1.0](https://github.com/ATiprime/Monotask-To-Do/releases/tag/android-v1.0)
+
+网页版支持日期显示、双击编辑和底部提示；长按发送与跨天转移依赖 Android 两个 APK 的系统接口。
+
+本次两个版本的差异见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能
 
-- 快捷清单：最多 5 项，勾选划线，拖动左侧把手排序
-- 除草器：勾选划线，一键清除已勾选项，支持 6 秒撤回
-- Windows 桌面端支持悬浮置顶、拖动排序和本地保存
-- 手机端支持离线使用、添加到主屏幕、独立 App 安装
+### 桌面端 1.2
+
+- 除草器右键待办，可「发送到快捷清单」，移动到清单末尾。
+- 除草器每条待办显示添加日期「——2026-12-02」，旧数据升级当天补记。
+- 除草器按添加顺序排列，新增待办在最下方。
+- 拖动除草器底边中间把手调节高度，自动记住，最小两行、最大到屏幕底部。
+- 快捷清单最多 5 项；已满时发送会提示，待办留在除草器。
+- 快捷清单未运行时也能接收，自动写入并启动快捷清单。
+- 快捷清单跨天自动转入除草器，保留勾选状态和原添加日期。
+- 双击待办编辑：回车保存、Esc 取消、点其它地方保存。
+- 快捷清单底部提示「任务分解到半个小时内完成」。
+
+### 手机端 1.1
+
+- 除草器显示添加日期「——2026-12-02」。
+- 除草器和快捷清单都支持双击编辑。
+- 长按除草器待办，选择「发送到快捷清单」；满 5 项时提示并保留。
+- 快捷清单跨天自动转入除草器，保留勾选状态和原添加日期。
+- 快捷清单底部提示「任务分解到半个小时内完成」。
+- 支持离线使用、添加到主屏幕、独立 App 安装。
 
 ## 目录结构
 
-- `WidgetCore.cs`、`QuickList.cs`、`WeederList.cs`：Windows C# WinForms 桌面端源码
-- `docs/`：手机端 PWA 源码，包含两个独立应用和共享数据层
-- `android/`：Android WebView 外壳与 APK 构建脚本
-- `build-widgets.ps1`：Windows EXE 构建脚本
-- `package-widgets.ps1`：Windows EXE 打包脚本
-- `docs/make-mobile-icons.ps1`：手机端图标生成脚本
+- `WidgetCore.cs`、`QuickList.cs`、`WeederList.cs`：Windows C# WinForms 桌面端 1.2 源码。
+- `android/src/`、`android/web/`、`android/res/`：Android 1.1 外壳、JS Bridge、ContentProvider 与前端源码。
+- `android/build-apks.ps1`：Android APK 构建脚本。
+- `docs/`：手机端 PWA 源码，包含两个独立应用和共享数据层。
+- `build-widgets.ps1`：Windows EXE 构建脚本。
+- `package-widgets.ps1`：Windows EXE 打包脚本。
+- `docs/make-mobile-icons.ps1`：手机端图标生成脚本。
 
 ## 构建
 
@@ -44,8 +68,12 @@ Android APK：
 powershell -ExecutionPolicy Bypass -File .\android\build-apks.ps1
 ```
 
-输出目录为 `android/dist/`。签名文件生成在 `android/keys/`，该目录不会提交到仓库，正式更新时需保留同一签名文件。
+输出目录为 `android/dist/`。签名文件生成在 `android/keys/`，该目录不会提交到仓库；正式更新时必须保留同一签名文件，否则无法覆盖升级。
 
-## 数据模型
+## 数据与升级
 
-手机端数据保存在本机，当前包含稳定的任务 ID、创建/更新时间、排序值、删除墓碑和修改设备标识，为后续接入云端同步做准备。桌面端与手机端目前尚未实现云端同步。
+- 桌面端数据保存在 `%LOCALAPPDATA%\FloatingTodoWidgets\`，1.2 与 1.1 数据格式兼容。
+- 手机端除草器数据键为 `monotask.weeder.v1`，快捷清单为 `monotask.quick.v1`。
+- 手机端 1.1 使用新的签名，不能直接覆盖安装 1.0。若已安装 1.0，请先卸载再安装 1.1；卸载会清除旧版数据。
+- 两个手机端 APK 需要一起安装；长按发送和跨天转移依赖两个应用同时存在。
+- 桌面端与手机端目前尚未实现云端同步。

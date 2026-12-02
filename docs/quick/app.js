@@ -1,9 +1,12 @@
-import { createListStore } from "../shared/store.js";
-import { setupInstall, haptic, isNativeShell } from "../shared/ui.js";
+import { createListStore, migrateLegacy } from "../shared/store.js";
+import { setupInstall, haptic, isNativeShell, toast } from "../shared/ui.js";
 
 const MAX_ITEMS = 5;
+const STORE_KEY = "monotask.quick.v1";
+migrateLegacy(STORE_KEY, "quick");
+
 const store = createListStore({
-  key: "monotask.quick.v1",
+  key: STORE_KEY,
   listId: "quick",
   maxItems: MAX_ITEMS
 });
@@ -22,8 +25,89 @@ let dragStartY = 0;
 let dragActive = false;
 let pendingRender = false;
 let suppressClickUntil = 0;
+let editingId = null;
+let lastTap = { id: null, time: 0 };
+let rolling = false;
+let failedDay = "";
+let currentDay = todayKey();
 
 setupInstall(installBtn);
+
+function pad(value) {
+  return String(value).padStart(2, "0");
+}
+
+function todayKey() {
+  const date = new Date();
+  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate());
+}
+
+function bridgeAvailable() {
+  return !!(window.AndroidShell && typeof window.AndroidShell.sendToWeeder === "function");
+}
+
+function getDayMark() {
+  if (!bridgeAvailable()) return "";
+  try {
+    return String(window.AndroidShell.getDayMark() || "");
+  } catch {
+    return "";
+  }
+}
+
+function setDayMark(value) {
+  if (!bridgeAvailable()) return;
+  try {
+    window.AndroidShell.setDayMark(value);
+  } catch {}
+}
+
+function sendToWeeder(item) {
+  if (!bridgeAvailable()) return "missing";
+  try {
+    return String(window.AndroidShell.sendToWeeder(item.text, item.createdAt, item.done));
+  } catch {
+    return "missing";
+  }
+}
+
+function checkDayRollover() {
+  if (!bridgeAvailable() || rolling) return;
+  const today = todayKey();
+  const mark = getDayMark();
+
+  if (!mark) {
+    setDayMark(today);
+    return;
+  }
+  if (mark === today) return;
+  if (failedDay === today) return;
+
+  const items = store.items;
+  if (!items.length) {
+    setDayMark(today);
+    return;
+  }
+
+  rolling = true;
+  let allOk = true;
+  for (const item of items) {
+    if (sendToWeeder(item) !== "ok") {
+      allOk = false;
+      break;
+    }
+  }
+  rolling = false;
+
+  if (allOk) {
+    store.clearAll();
+    setDayMark(today);
+    toast("已转入除草器 " + items.length + " 项");
+  } else {
+    failedDay = today;
+    toast("未安装除草器，待办保留");
+  }
+}
 
 function createEmptyState() {
   const element = document.createElement("div");
@@ -48,7 +132,7 @@ function updateComposer(count) {
 }
 
 function render() {
-  if (dragActive) {
+  if (dragActive || editingId) {
     pendingRender = true;
     return;
   }
@@ -77,8 +161,60 @@ function render() {
   listEl.appendChild(fragment);
 }
 
+function beginEdit(row, item) {
+  if (editingId) return;
+  const textEl = row.querySelector(".todo-text");
+  if (!textEl) return;
+
+  editingId = item.id;
+  const editor = document.createElement("input");
+  editor.type = "text";
+  editor.className = "todo-text-input";
+  editor.maxLength = 500;
+  editor.value = item.text;
+  editor.setAttribute("aria-label", "编辑待办内容");
+  textEl.replaceWith(editor);
+  row.classList.add("editing");
+  haptic(8);
+
+  requestAnimationFrame(() => {
+    editor.focus({ preventScroll: true });
+    editor.select();
+  });
+
+  let finished = false;
+  const finish = (save) => {
+    if (finished) return;
+    finished = true;
+    editingId = null;
+    row.classList.remove("editing");
+    const value = editor.value.trim();
+    if (save && value && value !== item.text) {
+      store.updateText(item.id, value);
+    } else {
+      render();
+    }
+    if (pendingRender) {
+      pendingRender = false;
+      render();
+    }
+  };
+
+  editor.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      finish(false);
+    }
+  });
+  editor.addEventListener("blur", () => finish(true));
+}
+
 store.subscribe(render);
 render();
+store.persistNow();
 
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -101,18 +237,36 @@ listEl.addEventListener("click", (event) => {
     event.stopPropagation();
     return;
   }
-  const actionEl = event.target.closest("[data-action]");
-  if (!actionEl) return;
-  const row = actionEl.closest(".todo-row");
-  if (!row) return;
-  const id = row.dataset.id;
-  haptic(8);
 
-  if (actionEl.dataset.action === "toggle") {
-    store.toggle(id);
-  } else if (actionEl.dataset.action === "delete") {
-    haptic(12);
-    store.remove(id);
+  const actionEl = event.target.closest("[data-action]");
+  if (actionEl) {
+    const row = actionEl.closest(".todo-row");
+    if (!row) return;
+    const id = row.dataset.id;
+    haptic(8);
+
+    if (actionEl.dataset.action === "toggle") {
+      store.toggle(id);
+    } else if (actionEl.dataset.action === "delete") {
+      haptic(12);
+      store.remove(id);
+    }
+    return;
+  }
+
+  const textEl = event.target.closest(".todo-text");
+  if (!textEl) return;
+  const row = textEl.closest(".todo-row");
+  if (!row) return;
+
+  const now = Date.now();
+  const id = row.dataset.id;
+  if (lastTap.id === id && now - lastTap.time < 360) {
+    lastTap = { id: null, time: 0 };
+    const item = store.items.find((entry) => entry.id === id);
+    if (item) beginEdit(row, item);
+  } else {
+    lastTap = { id, time: now };
   }
 });
 
@@ -209,6 +363,39 @@ listEl.addEventListener("pointercancel", (event) => finishDrag(event, true));
 listEl.addEventListener("contextmenu", (event) => {
   if (draggingRow || event.target.closest(".grip")) event.preventDefault();
 });
+
+window.__reloadStore = () => {
+  if (dragActive || editingId) return;
+  store.reload();
+};
+
+window.__onResume = () => {
+  if (!dragActive && !editingId) store.reload();
+  currentDay = todayKey();
+  checkDayRollover();
+};
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    if (!dragActive && !editingId) store.reload();
+    checkDayRollover();
+  }
+});
+
+if (bridgeAvailable() && !getDayMark()) {
+  setDayMark(todayKey());
+}
+
+checkDayRollover();
+
+window.setInterval(() => {
+  const today = todayKey();
+  if (today !== currentDay) {
+    currentDay = today;
+    failedDay = "";
+    checkDayRollover();
+  }
+}, 30000);
 
 if ("serviceWorker" in navigator && !isNativeShell()) {
   window.addEventListener("load", () => {

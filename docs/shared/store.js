@@ -1,8 +1,20 @@
 const DEVICE_KEY = "monotask.device.v1";
 const SCHEMA = 1;
 const memory = new Map();
+const nativeBridge =
+  typeof window !== "undefined" && window.AndroidShell ? window.AndroidShell : null;
 
-function storageGet(key) {
+function hasNative() {
+  return !!(nativeBridge && typeof nativeBridge.readStore === "function");
+}
+
+export function storageGet(key) {
+  if (hasNative()) {
+    try {
+      const value = nativeBridge.readStore(key);
+      if (value !== null && value !== undefined && value !== "") return value;
+    } catch {}
+  }
   try {
     return localStorage.getItem(key);
   } catch {
@@ -10,11 +22,16 @@ function storageGet(key) {
   }
 }
 
-function storageSet(key, value) {
+export function storageSet(key, value) {
   try {
     localStorage.setItem(key, value);
   } catch {
     memory.set(key, value);
+  }
+  if (hasNative()) {
+    try {
+      nativeBridge.writeStore(key, value);
+    } catch {}
   }
 }
 
@@ -54,6 +71,65 @@ function normalizeItem(raw) {
     deletedAt: raw.deletedAt ? asNumber(raw.deletedAt, 0) : null,
     updatedBy: raw.updatedBy ? String(raw.updatedBy) : null
   };
+}
+
+/**
+ * 1.0 kept everything in localStorage. New versions also mirror the list into
+ * native storage so the other app can append items through a ContentProvider.
+ * This merges the old browser data once, keeping ids and created dates.
+ */
+export function migrateLegacy(key, listId) {
+  if (!hasNative()) return;
+  const flagKey = "flag:" + key + ":migrated";
+  if (storageGet(flagKey) === "1") return;
+
+  let legacyRaw = null;
+  try {
+    legacyRaw = localStorage.getItem(key);
+  } catch {}
+
+  let legacyItems = [];
+  if (legacyRaw) {
+    try {
+      const parsed = JSON.parse(legacyRaw);
+      if (parsed && Array.isArray(parsed.items)) {
+        legacyItems = parsed.items.map(normalizeItem).filter(Boolean);
+      }
+    } catch {}
+  }
+
+  if (legacyItems.length) {
+    let nativeRaw = "";
+    try {
+      nativeRaw = nativeBridge.readStore(key) || "";
+    } catch {}
+    let nativeItems = [];
+    if (nativeRaw) {
+      try {
+        const parsed = JSON.parse(nativeRaw);
+        if (parsed && Array.isArray(parsed.items)) {
+          nativeItems = parsed.items.map(normalizeItem).filter(Boolean);
+        }
+      } catch {}
+    }
+
+    const existing = new Set(nativeItems.map((item) => item.id));
+    const missing = legacyItems.filter((item) => !existing.has(item.id));
+    if (missing.length) {
+      const legacyIds = new Set(legacyItems.map((item) => item.id));
+      const merged = legacyItems.concat(nativeItems.filter((item) => !legacyIds.has(item.id)));
+      merged.sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
+      merged.forEach((item, index) => {
+        item.order = index;
+      });
+      storageSet(
+        key,
+        JSON.stringify({ schema: SCHEMA, listId, updatedAt: Date.now(), items: merged })
+      );
+    }
+  }
+
+  storageSet(flagKey, "1");
 }
 
 export function createListStore({ key, listId, maxItems = Infinity }) {
@@ -148,6 +224,20 @@ export function createListStore({ key, listId, maxItems = Infinity }) {
     commit();
   }
 
+  function updateText(id, text) {
+    const item = state.items.find((entry) => entry.id === id && !entry.deletedAt);
+    if (!item) return false;
+    const clean = String(text ?? "").trim().slice(0, 500);
+    if (!clean || clean === item.text) return false;
+    const now = Date.now();
+    item.text = clean;
+    item.updatedAt = now;
+    item.updatedBy = deviceId;
+    state.updatedAt = now;
+    commit();
+    return true;
+  }
+
   function remove(id) {
     const item = state.items.find((entry) => entry.id === id && !entry.deletedAt);
     if (!item) return;
@@ -193,6 +283,23 @@ export function createListStore({ key, listId, maxItems = Infinity }) {
     return count;
   }
 
+  function clearAll() {
+    const now = Date.now();
+    let count = 0;
+    state.items.forEach((item) => {
+      if (!item.deletedAt) {
+        item.deletedAt = now;
+        item.updatedAt = now;
+        item.updatedBy = deviceId;
+        count += 1;
+      }
+    });
+    if (!count) return 0;
+    state.updatedAt = now;
+    commit();
+    return count;
+  }
+
   function snapshot() {
     return JSON.parse(JSON.stringify(state));
   }
@@ -201,6 +308,15 @@ export function createListStore({ key, listId, maxItems = Infinity }) {
     state = normalizeState(nextState);
     state.updatedAt = Date.now();
     commit();
+  }
+
+  function reload() {
+    state = load();
+    notify();
+  }
+
+  function persistNow() {
+    persist();
   }
 
   function subscribe(listener) {
@@ -226,11 +342,15 @@ export function createListStore({ key, listId, maxItems = Infinity }) {
     },
     add,
     toggle,
+    updateText,
     remove,
     reorder,
     clearDone,
+    clearAll,
     snapshot,
     restore,
+    reload,
+    persistNow,
     subscribe
   };
 }

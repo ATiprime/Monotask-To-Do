@@ -1,78 +1,56 @@
 package com.monotask.shell;
 
 import android.app.Activity;
-import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
-import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
+
 public class MainActivity extends Activity {
+    private static WeakReference<MainActivity> current = new WeakReference<MainActivity>(null);
+
     private WebView webView;
     private LocalServer server;
+    private String root = "weeder";
+    private int port = 48766;
+    private int background = Color.rgb(18, 23, 19);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        current = new WeakReference<MainActivity>(this);
 
-        String path = "quick";
-        int port = 48765;
-        int color = Color.rgb(21, 22, 26);
+        readShellConfig();
 
-        try {
-            ActivityInfo info = getPackageManager().getActivityInfo(
-                    getComponentName(), PackageManager.GET_META_DATA);
-            Bundle meta = info.metaData;
-            if (meta != null) {
-                path = meta.getString("monotask.path", path);
-                Object portValue = meta.get("monotask.port");
-                if (portValue instanceof Number) {
-                    port = ((Number) portValue).intValue();
-                } else if (portValue != null) {
-                    port = Integer.parseInt(String.valueOf(portValue));
-                }
-                Object colorValue = meta.get("monotask.bg");
-                if (colorValue instanceof Number) {
-                    color = getResources().getColor(((Number) colorValue).intValue());
-                }
-            }
-        } catch (Exception ignored) {
-        }
-
-        Window window = getWindow();
-        window.setStatusBarColor(color);
-        window.setNavigationBarColor(color);
-        int flags = window.getDecorView().getSystemUiVisibility();
+        getWindow().setStatusBarColor(background);
+        getWindow().setNavigationBarColor(background);
+        int flags = getWindow().getDecorView().getSystemUiVisibility();
         flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-        if (Build.VERSION.SDK_INT >= 26) {
-            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        }
-        window.getDecorView().setSystemUiVisibility(flags);
+        getWindow().getDecorView().setSystemUiVisibility(flags);
 
-        server = LocalServer.start(getApplicationContext(), port);
+        server = LocalServer.start(getAssets(), port);
         if (server == null) {
-            TextView message = new TextView(this);
-            message.setText("本地页面服务启动失败，请完全关闭应用后重试。");
-            message.setTextColor(Color.WHITE);
-            message.setTextSize(16f);
-            message.setGravity(android.view.Gravity.CENTER);
-            message.setBackgroundColor(color);
-            setContentView(message);
+            TextView error = new TextView(this);
+            error.setText("本地页面服务启动失败，请完全关闭应用后重试。");
+            error.setTextColor(Color.WHITE);
+            error.setTextSize(16f);
+            error.setGravity(Gravity.CENTER);
+            error.setBackgroundColor(background);
+            setContentView(error);
             return;
         }
 
         webView = new WebView(this);
-        webView.setBackgroundColor(color);
+        webView.setBackgroundColor(background);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
 
         WebSettings settings = webView.getSettings();
@@ -86,28 +64,65 @@ public class MainActivity extends Activity {
         settings.setDisplayZoomControls(false);
         settings.setSupportMultipleWindows(false);
         settings.setMediaPlaybackRequiresUserGesture(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
-        webView.setWebViewClient(new WebViewClient() {
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                if (uri != null && "127.0.0.1".equals(uri.getHost())) {
-                    return false;
-                }
-                if (uri != null) {
+        webView.addJavascriptInterface(new Bridge(this), "AndroidShell");
+        webView.setWebViewClient(new WebViewClient());
+        setContentView(webView, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        webView.loadUrl("http://127.0.0.1:" + port + "/" + root + "/?native=1");
+    }
+
+    private void readShellConfig() {
+        try {
+            ActivityInfo info = getPackageManager().getActivityInfo(
+                    getComponentName(), PackageManager.GET_META_DATA);
+            Bundle meta = info.metaData;
+            if (meta != null) {
+                root = meta.getString("monotask.path", root);
+                Object value = meta.get("monotask.port");
+                if (value instanceof Number) {
+                    port = ((Number) value).intValue();
+                } else if (value != null) {
                     try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
-                    } catch (Exception ignored) {
+                        port = Integer.parseInt(String.valueOf(value));
+                    } catch (NumberFormatException ignored) {
                     }
                 }
-                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        if ("quick".equals(root)) {
+            background = Color.rgb(21, 22, 26);
+        }
+    }
+
+    /** Called by the local ContentProvider after another app appended an item. */
+    public static void notifyStoreChanged() {
+        final MainActivity activity = current.get();
+        if (activity == null) return;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (activity.webView == null) return;
+                activity.webView.evaluateJavascript(
+                        "window.__reloadStore&&window.__reloadStore()", null);
             }
         });
+    }
 
-        setContentView(webView, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-        webView.loadUrl("http://127.0.0.1:" + port + "/" + path + "/?native=1");
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView == null) return;
+        webView.onResume();
+        webView.evaluateJavascript("window.__onResume&&window.__onResume()", null);
+    }
+
+    @Override
+    protected void onPause() {
+        if (webView != null) webView.onPause();
+        super.onPause();
     }
 
     @Override
@@ -120,22 +135,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onPause() {
-        super.onPause();
-        if (webView != null) webView.onPause();
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (webView != null) webView.onResume();
-    }
-
-    @Override
     protected void onDestroy() {
+        current = new WeakReference<MainActivity>(null);
         if (webView != null) {
             webView.destroy();
             webView = null;
+        }
+        if (server != null) {
+            server.stop();
+            server = null;
         }
         super.onDestroy();
     }

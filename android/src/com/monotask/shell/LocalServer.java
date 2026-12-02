@@ -12,127 +12,117 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.net.URLDecoder;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
 
+/**
+ * Serves the packaged web assets on 127.0.0.1 so the WebView keeps the same origin
+ * as previous versions (localStorage survives upgrades).
+ */
 public final class LocalServer {
-    private static LocalServer instance;
-
     private final AssetManager assets;
-    private final ServerSocket serverSocket;
-    private final ExecutorService workers;
+    private final int port;
+    private final ExecutorService workers = Executors.newFixedThreadPool(3);
+    private ServerSocket serverSocket;
+    private volatile boolean running;
 
-    public static synchronized LocalServer start(android.content.Context context, int port) {
-        if (instance != null) return instance;
-        try {
-            instance = new LocalServer(context.getAssets(), port);
-        } catch (IOException error) {
-            instance = null;
-        }
-        return instance;
-    }
-
-    private LocalServer(AssetManager assets, int port) throws IOException {
+    private LocalServer(AssetManager assets, int port) {
         this.assets = assets;
-        this.serverSocket = new ServerSocket();
-        this.serverSocket.setReuseAddress(true);
-        this.serverSocket.bind(new InetSocketAddress(
-                InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }), port));
-        this.workers = Executors.newCachedThreadPool(new ThreadFactory() {
-            @Override
-            public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "monotask-assets");
-                thread.setDaemon(true);
-                return thread;
-            }
-        });
-
-        Thread acceptThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                acceptLoop();
-            }
-        }, "monotask-server");
-        acceptThread.setDaemon(true);
-        acceptThread.start();
+        this.port = port;
     }
 
-    private void acceptLoop() {
-        while (!serverSocket.isClosed()) {
-            try {
-                final Socket client = serverSocket.accept();
-                workers.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        handle(client);
+    public static LocalServer start(AssetManager assets, int port) {
+        LocalServer server = new LocalServer(assets, port);
+        return server.start() ? server : null;
+    }
+
+    private boolean start() {
+        try {
+            serverSocket = new ServerSocket();
+            serverSocket.setReuseAddress(true);
+            serverSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 40);
+            running = true;
+            Thread accept = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (running) {
+                        try {
+                            final Socket client = serverSocket.accept();
+                            workers.execute(new Runnable() {
+                                @Override
+                                public void run() {
+                                    handle(client);
+                                }
+                            });
+                        } catch (IOException error) {
+                            if (!running) return;
+                            try {
+                                Thread.sleep(80);
+                            } catch (InterruptedException ignored) {
+                                return;
+                            }
+                        }
                     }
-                });
-            } catch (IOException ignored) {
-                break;
-            }
+                }
+            }, "monotask-assets");
+            accept.setDaemon(true);
+            accept.start();
+            return true;
+        } catch (Exception error) {
+            stop();
+            return false;
         }
+    }
+
+    public void stop() {
+        running = false;
+        try {
+            if (serverSocket != null) serverSocket.close();
+        } catch (IOException ignored) {
+        }
+        serverSocket = null;
+        workers.shutdownNow();
     }
 
     private void handle(Socket client) {
         try {
             client.setSoTimeout(5000);
-            BufferedInputStream input = new BufferedInputStream(client.getInputStream());
+            InputStream input = new BufferedInputStream(client.getInputStream());
             String requestLine = readLine(input);
-            if (requestLine == null) return;
+            if (requestLine == null || requestLine.isEmpty()) return;
 
             String[] parts = requestLine.split(" ");
-            if (parts.length < 2 || !"GET".equals(parts[0])) {
-                writeNotFound(client.getOutputStream());
+            if (parts.length < 2 || !"GET".equalsIgnoreCase(parts[0])) {
+                respond(client, 405, "text/plain", "Method Not Allowed".getBytes("UTF-8"));
                 return;
             }
 
-            String path = extractPath(parts[1]);
-            if (path == null || path.indexOf("..") >= 0) {
-                writeNotFound(client.getOutputStream());
+            String path = parts[1];
+            int query = path.indexOf('?');
+            if (query >= 0) path = path.substring(0, query);
+            int hash = path.indexOf('#');
+            if (hash >= 0) path = path.substring(0, hash);
+            path = URLDecoder.decode(path, "UTF-8");
+            if (!path.startsWith("/")) path = "/" + path;
+            if (path.endsWith("/")) path = path + "index.html";
+            if (path.contains("..")) {
+                respond(client, 404, "text/plain", "Not Found".getBytes("UTF-8"));
                 return;
             }
-            if (path.length() == 0 || path.equals("/")) {
-                path = "/index.html";
-            } else if (path.endsWith("/")) {
-                path = path + "index.html";
-            }
 
-            String relative = path.startsWith("/") ? path.substring(1) : path;
-            String assetPath = "mt__" + relative.replace("/", "__");
-            InputStream asset;
+            String assetName = "mt__" + path.substring(1).replace("/", "__");
+            byte[] body;
             try {
-                asset = assets.open(assetPath);
-            } catch (IOException missing) {
-                writeNotFound(client.getOutputStream());
-                return;
-            }
-
-            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-            byte[] chunk = new byte[8192];
-            int read;
-            try {
-                while ((read = asset.read(chunk)) != -1) {
-                    buffer.write(chunk, 0, read);
-                }
-            } finally {
+                InputStream asset = assets.open(assetName);
+                body = readAll(asset);
                 asset.close();
+            } catch (IOException missing) {
+                respond(client, 404, "text/plain", "Not Found".getBytes("UTF-8"));
+                return;
             }
-
-            byte[] body = buffer.toByteArray();
-            String header = "HTTP/1.1 200 OK\r\n"
-                    + "Content-Type: " + mimeType(path) + "\r\n"
-                    + "Content-Length: " + body.length + "\r\n"
-                    + "Cache-Control: no-store\r\n"
-                    + "Connection: close\r\n\r\n";
-            OutputStream output = new BufferedOutputStream(client.getOutputStream());
-            output.write(header.getBytes("US-ASCII"));
-            output.write(body);
-            output.flush();
-        } catch (SocketTimeoutException ignored) {
-        } catch (IOException ignored) {
+            respond(client, 200, mimeFor(path), body);
+        } catch (Exception ignored) {
         } finally {
             try {
                 client.close();
@@ -141,55 +131,49 @@ public final class LocalServer {
         }
     }
 
-    private static String readLine(InputStream input) throws IOException {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        int value;
-        while ((value = input.read()) != -1) {
-            if (value == '\n') break;
-            if (value != '\r') buffer.write(value);
-            if (buffer.size() > 8192) break;
-        }
-        if (buffer.size() == 0 && value == -1) return null;
-        return buffer.toString("US-ASCII");
+    private static void respond(Socket client, int status, String mime, byte[] body) throws IOException {
+        OutputStream raw = client.getOutputStream();
+        BufferedOutputStream out = new BufferedOutputStream(raw);
+        String head = "HTTP/1.1 " + status + (status == 200 ? " OK" : status == 404 ? " Not Found" : " Error") + "\r\n"
+                + "Content-Type: " + mime + "\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(head.getBytes("UTF-8"));
+        out.write(body);
+        out.flush();
     }
 
-    private static String extractPath(String target) {
-        try {
-            if (target.startsWith("http://") || target.startsWith("https://")) {
-                java.net.URI uri = java.net.URI.create(target);
-                return uri.getPath();
-            }
-            int query = target.indexOf('?');
-            if (query >= 0) target = target.substring(0, query);
-            return URLDecoder.decode(target, "UTF-8");
-        } catch (Exception error) {
-            return null;
-        }
-    }
-
-    private static String mimeType(String path) {
+    private static String mimeFor(String path) {
         String lower = path.toLowerCase();
-        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html; charset=utf-8";
+        if (lower.endsWith(".html")) return "text/html; charset=utf-8";
         if (lower.endsWith(".css")) return "text/css; charset=utf-8";
         if (lower.endsWith(".js")) return "application/javascript; charset=utf-8";
-        if (lower.endsWith(".webmanifest")) return "application/manifest+json; charset=utf-8";
-        if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+        if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) return "application/manifest+json; charset=utf-8";
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".svg")) return "image/svg+xml";
         if (lower.endsWith(".ico")) return "image/x-icon";
-        if (lower.endsWith(".txt") || lower.endsWith(".md")) return "text/plain; charset=utf-8";
         return "application/octet-stream";
     }
 
-    private static void writeNotFound(OutputStream output) throws IOException {
-        byte[] body = "Not found".getBytes("UTF-8");
-        String header = "HTTP/1.1 404 Not Found\r\n"
-                + "Content-Type: text/plain; charset=utf-8\r\n"
-                + "Content-Length: " + body.length + "\r\n"
-                + "Connection: close\r\n\r\n";
-        BufferedOutputStream buffered = new BufferedOutputStream(output);
-        buffered.write(header.getBytes("US-ASCII"));
-        buffered.write(body);
-        buffered.flush();
+    private static byte[] readAll(InputStream input) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int read;
+        while ((read = input.read(chunk)) != -1) {
+            buffer.write(chunk, 0, read);
+        }
+        return buffer.toByteArray();
+    }
+
+    private static String readLine(InputStream input) throws IOException {
+        StringBuilder line = new StringBuilder();
+        int value;
+        while ((value = input.read()) != -1) {
+            if (value == '\n') break;
+            if (value != '\r') line.append((char) value);
+            if (line.length() > 2048) break;
+        }
+        return line.length() == 0 ? null : line.toString();
     }
 }
