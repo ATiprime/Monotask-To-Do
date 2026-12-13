@@ -167,5 +167,5 @@ function Save-Icon([string]$file, [System.Drawing.Color]$accent, [string]$kind =
 $root = $PSScriptRoot
 Save-Icon (Join-Path $root "quick-icon.ico") ([System.Drawing.Color]::FromArgb(231, 168, 92))
 Save-Icon (Join-Path $root "weeder-icon.ico") ([System.Drawing.Color]::FromArgb(116, 192, 142))
-Save-Icon (Join-Path $root "focus-icon.ico") ([System.Drawing.Color]::FromArgb(118, 196, 152)) "clock"
+Save-Icon (Join-Path $root "focus-icon.ico") ([System.Drawing.Color]::FromArgb(92, 136, 206)) "clock"
 Write-Host "Icons generated"

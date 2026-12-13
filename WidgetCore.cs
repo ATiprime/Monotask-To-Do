@@ -23,11 +23,18 @@ internal static class NativeMethods
     public const int ICON_BIG = 1;
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TOPMOST = 0x00000008;
+    public const int WS_EX_TRANSPARENT = 0x00000020;
+    public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int WS_EX_NOACTIVATE = 0x08000000;
+    public const int WM_NCHITTEST = 0x0084;
+    public const int HTTRANSPARENT = -1;
 
     public static readonly IntPtr HwndTopMost = new IntPtr(-1);
+    public static readonly IntPtr HwndBottom = new IntPtr(1);
 
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
@@ -206,20 +213,21 @@ internal static class WidgetThemes
         CheckBorder = Color.FromArgb(76, 90, 79)
     };
 
+    // 专注计时器用暗蓝色，和它的桌面壁纸保持同一色系。
     public static readonly WidgetTheme Focus = new WidgetTheme
     {
-        Bg = Color.FromArgb(15, 19, 18),
-        Surface = Color.FromArgb(23, 29, 27),
-        SurfaceHover = Color.FromArgb(31, 39, 36),
-        Border = Color.FromArgb(40, 49, 45),
-        Row = Color.FromArgb(22, 28, 26),
-        RowHover = Color.FromArgb(30, 37, 34),
-        Text = Color.FromArgb(238, 243, 239),
-        Muted = Color.FromArgb(134, 149, 142),
-        Accent = Color.FromArgb(118, 196, 152),
-        AccentSoft = Color.FromArgb(25, 41, 32),
+        Bg = Color.FromArgb(12, 16, 26),
+        Surface = Color.FromArgb(20, 27, 41),
+        SurfaceHover = Color.FromArgb(28, 37, 55),
+        Border = Color.FromArgb(39, 50, 72),
+        Row = Color.FromArgb(18, 24, 37),
+        RowHover = Color.FromArgb(26, 34, 50),
+        Text = Color.FromArgb(235, 240, 249),
+        Muted = Color.FromArgb(132, 145, 168),
+        Accent = Color.FromArgb(92, 136, 206),
+        AccentSoft = Color.FromArgb(24, 36, 58),
         Danger = Color.FromArgb(224, 122, 122),
-        CheckBorder = Color.FromArgb(74, 89, 80)
+        CheckBorder = Color.FromArgb(70, 85, 110)
     };
 }
 
@@ -244,6 +252,13 @@ internal static class WidgetFonts
     public static readonly Font OverlayTitle = new Font(FamilyName, 10.5f, FontStyle.Bold, GraphicsUnit.Point);
     public static readonly Font OverlayTask = new Font(FamilyName, 14f, FontStyle.Bold, GraphicsUnit.Point);
     public static readonly Font OverlaySmall = new Font(FamilyName, 8.6f, FontStyle.Regular, GraphicsUnit.Point);
+    public static readonly Font WallLabel = new Font(FamilyName, 11f, FontStyle.Regular, GraphicsUnit.Point);
+    public static readonly Font WallTask = new Font(FamilyName, 25f, FontStyle.Bold, GraphicsUnit.Point);
+    public static readonly Font WallTime = new Font(FamilyName, 43f, FontStyle.Bold, GraphicsUnit.Point);
+    public static readonly Font WallHint = new Font(FamilyName, 9.3f, FontStyle.Regular, GraphicsUnit.Point);
+    public static readonly Font BarLabel = new Font(FamilyName, 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+    public static readonly Font BarTime = new Font(FamilyName, 9.8f, FontStyle.Bold, GraphicsUnit.Point);
+    public static readonly Font BarButton = new Font(FamilyName, 8.6f, FontStyle.Bold, GraphicsUnit.Point);
 
     private static string PickFamily()
     {

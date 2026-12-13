@@ -1,8 +1,10 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Media;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 internal static class FocusSession
@@ -17,17 +19,18 @@ internal sealed class FocusForm : FloatingWidgetForm
     private readonly ActionButton action;
     private readonly WidgetNotice notice;
     private readonly System.Windows.Forms.Timer ticker;
-    private readonly System.Windows.Forms.Timer startTimer;
     private readonly System.Windows.Forms.Timer previewTimer;
 
-    private FocusOverlayForm overlay;
+    private FocusWallpaperForm wallpaper;
+    private FocusTopBar topBar;
+    private DesktopEscapeWatcher escapeWatcher;
     private DateTime endTime;
     private bool running;
     private string task = "";
 
     public FocusForm()
         : base(WidgetThemes.Focus, new WidgetStorage("focus-timer"),
-            "专注", "全屏专注 25 分钟 · Esc 结束")
+            "专注", "25 分钟 · 桌面壁纸模式")
     {
         ClientSize = new Size(S(364), S(392));
 
@@ -48,11 +51,6 @@ internal sealed class FocusForm : FloatingWidgetForm
         ticker = new System.Windows.Forms.Timer();
         ticker.Interval = 250;
         ticker.Tick += delegate { Tick(); };
-
-        // 先隐藏主窗口，等桌面重绘后再截图做虚化背景，避免把自己截进去。
-        startTimer = new System.Windows.Forms.Timer();
-        startTimer.Interval = 220;
-        startTimer.Tick += delegate { BeginOverlay(); };
 
         previewTimer = new System.Windows.Forms.Timer();
         previewTimer.Interval = 3000;
@@ -113,51 +111,60 @@ internal sealed class FocusForm : FloatingWidgetForm
         dial.SetReady();
         action.Label = "专注中…";
         action.Enabled = false;
-        Hide();
-        startTimer.Start();
-    }
 
-    private void BeginOverlay()
-    {
-        startTimer.Stop();
-        if (!running) return;
+        Rectangle focusScreen = Screen.FromControl(this).Bounds;
+        Rectangle virtualBounds = SystemInformation.VirtualScreen;
+        endTime = DateTime.UtcNow.AddSeconds(FocusSession.TotalSeconds);
+
+        // 先把主窗口藏起来，桌面上只留下壁纸层和顶部提示条。
+        Hide();
 
         try
         {
-            Rectangle virtualBounds = SystemInformation.VirtualScreen;
-            Rectangle focusScreen = Screen.FromControl(this).Bounds;
-            Bitmap background = FocusOverlayForm.CaptureBlurred(virtualBounds);
-
-            FocusOverlayForm created = new FocusOverlayForm(T, background,
+            FocusWallpaperForm wall = new FocusWallpaperForm(T,
                 virtualBounds, focusScreen, task);
-            overlay = created;
-            created.FinishRequested += delegate { FinishFocus(); };
-            created.FormClosed += delegate
+            wallpaper = wall;
+            wall.FormClosed += delegate
             {
-                // 用户用 Alt+F4 等方式关掉全屏层时也要把主窗口恢复出来。
-                if (overlay != null)
+                if (wallpaper == wall)
                 {
-                    overlay = null;
+                    wallpaper = null;
                     FinishFocus();
                 }
             };
+            wall.Show();
 
-            endTime = DateTime.UtcNow.AddSeconds(FocusSession.TotalSeconds);
-            created.Show();
-            created.Activate();
+            FocusTopBar bar = new FocusTopBar(T, focusScreen, task);
+            topBar = bar;
+            bar.FinishRequested += delegate { FinishFocus(); };
+            bar.FormClosed += delegate
+            {
+                if (topBar == bar)
+                {
+                    topBar = null;
+                    FinishFocus();
+                }
+            };
+            bar.Show();
+            bar.UpdateTime(FocusSession.TotalSeconds, false);
+
             ticker.Start();
-            UpdateOverlay();
+            escapeWatcher = new DesktopEscapeWatcher(delegate
+            {
+                try { BeginInvoke(new Action(FinishFocus)); }
+                catch { }
+            });
         }
         catch
         {
-            // 全屏层创建失败时不要让主窗口一直藏着。
+            // 壁纸层或提示条创建失败时不要让主窗口一直藏着。
             FinishFocus();
         }
     }
 
     private void Tick()
     {
-        if (overlay == null)
+        if (wallpaper == null && topBar == null)
         {
             ticker.Stop();
             return;
@@ -167,21 +174,17 @@ internal sealed class FocusForm : FloatingWidgetForm
         if (remaining <= 0.0)
         {
             ticker.Stop();
-            overlay.UpdateTime(0, true);
+            if (wallpaper != null) wallpaper.UpdateTime(0, true);
+            if (topBar != null) topBar.UpdateTime(0, true);
             PlayDoneSound();
             return;
         }
-        UpdateOverlay();
-    }
 
-    private void UpdateOverlay()
-    {
-        if (overlay == null) return;
-        double remaining = (endTime - DateTime.UtcNow).TotalSeconds;
         int seconds = (int)Math.Ceiling(remaining);
         if (seconds < 0) seconds = 0;
         if (seconds > FocusSession.TotalSeconds) seconds = FocusSession.TotalSeconds;
-        overlay.UpdateTime(seconds, false);
+        if (wallpaper != null) wallpaper.UpdateTime(seconds, false);
+        if (topBar != null) topBar.UpdateTime(seconds, false);
     }
 
     private void FinishFocus()
@@ -189,14 +192,17 @@ internal sealed class FocusForm : FloatingWidgetForm
         if (!running) return;
         running = false;
         ticker.Stop();
-        startTimer.Stop();
 
-        if (overlay != null)
-        {
-            FocusOverlayForm closing = overlay;
-            overlay = null;
-            closing.Close();
-        }
+        DesktopEscapeWatcher watcher = escapeWatcher;
+        escapeWatcher = null;
+        if (watcher != null) watcher.Dispose();
+
+        FocusTopBar bar = topBar;
+        FocusWallpaperForm wall = wallpaper;
+        topBar = null;
+        wallpaper = null;
+        if (bar != null) bar.Close();
+        if (wall != null) wall.Close();
 
         action.Enabled = true;
         action.Label = "开始专注";
@@ -223,16 +229,25 @@ internal sealed class FocusForm : FloatingWidgetForm
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         ticker.Stop();
-        startTimer.Stop();
         previewTimer.Stop();
         ticker.Dispose();
-        startTimer.Dispose();
         previewTimer.Dispose();
-        if (overlay != null)
+        if (escapeWatcher != null)
         {
-            FocusOverlayForm closing = overlay;
-            overlay = null;
-            closing.Close();
+            escapeWatcher.Dispose();
+            escapeWatcher = null;
+        }
+        if (topBar != null)
+        {
+            FocusTopBar bar = topBar;
+            topBar = null;
+            bar.Close();
+        }
+        if (wallpaper != null)
+        {
+            FocusWallpaperForm wall = wallpaper;
+            wallpaper = null;
+            wall.Close();
         }
         base.OnFormClosing(e);
     }
@@ -403,48 +418,58 @@ internal static class FocusSource
     }
 }
 
-internal sealed class FocusOverlayForm : Form
+// 桌面壁纸层：铺满整个虚拟屏幕，但始终压在所有普通窗口下面，
+// 也不接收鼠标、不抢焦点，所以用户照常打开别的软件，只是桌面上多了一层专注背景。
+internal sealed class FocusWallpaperForm : Form
 {
     private readonly WidgetTheme T;
-    private readonly Bitmap background;
     private readonly Rectangle virtualBounds;
     private readonly Rectangle focusScreen;
     private readonly string taskText;
 
-    private RectangleF card;
-    private RectangleF button;
-    private bool buttonHot;
-    private bool buttonDown;
     private int remainingSeconds = FocusSession.TotalSeconds;
     private bool completed;
 
-    public event EventHandler FinishRequested;
-
-    public FocusOverlayForm(WidgetTheme theme, Bitmap background,
-        Rectangle virtualBounds, Rectangle focusScreen, string task)
+    public FocusWallpaperForm(WidgetTheme theme, Rectangle virtualBounds,
+        Rectangle focusScreen, string task)
     {
         T = theme;
-        this.background = background;
         this.virtualBounds = virtualBounds;
         this.focusScreen = focusScreen;
         taskText = task == null ? "" : task;
 
-        Text = "专注";
+        Text = "专注壁纸";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         Bounds = virtualBounds;
-        BackColor = Color.Black;
+        BackColor = T.Bg;
         ShowInTaskbar = false;
         AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true;
-        TopMost = true;
-        KeyPreview = true;
+        TopMost = false;
         SetStyle(
             ControlStyles.AllPaintingInWmPaint |
             ControlStyles.OptimizedDoubleBuffer |
             ControlStyles.UserPaint |
             ControlStyles.ResizeRedraw,
             true);
+    }
+
+    protected override bool ShowWithoutActivation
+    {
+        get { return true; }
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.ExStyle |= NativeMethods.WS_EX_TOOLWINDOW |
+                NativeMethods.WS_EX_NOACTIVATE |
+                NativeMethods.WS_EX_TRANSPARENT;
+            return cp;
+        }
     }
 
     public void UpdateTime(int seconds, bool done)
@@ -460,150 +485,372 @@ internal sealed class FocusOverlayForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        // 快捷清单和除草器默认也是置顶窗口；显式把自己提到置顶组最前面，
-        // 否则全屏虚化层会被它们挡住。
-        NativeMethods.SetWindowPos(Handle, NativeMethods.HwndTopMost,
+        // 放到 Z 序最底部：普通窗口和任务栏都在它上面，桌面就像换了壁纸。
+        NativeMethods.SetWindowPos(Handle, NativeMethods.HwndBottom,
             0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE |
-            NativeMethods.SWP_SHOWWINDOW);
-        Activate();
-        Focus();
-    }
-
-    protected override void OnResize(EventArgs e)
-    {
-        base.OnResize(e);
-        LayoutCard();
-    }
-
-    private void LayoutCard()
-    {
-        int cardWidth = Math.Min(Ui.Px(560), Math.Max(Ui.Px(300), Width - Ui.Px(80)));
-        int cardHeight = Math.Min(Ui.Px(370), Math.Max(Ui.Px(300), focusScreen.Height - Ui.Px(48)));
-        float cx = focusScreen.Left - virtualBounds.Left + focusScreen.Width / 2f;
-        float cy = focusScreen.Top - virtualBounds.Top + focusScreen.Height / 2f;
-        card = new RectangleF(cx - cardWidth / 2f, cy - cardHeight / 2f,
-            cardWidth, cardHeight);
-
-        int bw = Ui.Px(184);
-        int bh = Ui.Px(40);
-        button = new RectangleF(cx - bw / 2f, card.Bottom - Ui.Px(68), bw, bh);
+            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        if (background != null)
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        Rectangle focus = new Rectangle(
+            focusScreen.Left - virtualBounds.Left,
+            focusScreen.Top - virtualBounds.Top,
+            focusScreen.Width,
+            focusScreen.Height);
+
+        DrawBackdrop(g, focus);
+
+        int contentWidth = Math.Min(Ui.Px(880), Math.Max(Ui.Px(240), focus.Width - Ui.Px(120)));
+        int labelHeight = Ui.Px(28);
+        int taskHeight = Ui.Px(86);
+        int timerHeight = Ui.Px(72);
+        int barHeight = Math.Max(3, Ui.Px(4));
+        int hintHeight = Ui.Px(22);
+        int gap = Ui.Px(10);
+
+        int total = labelHeight + gap + taskHeight + gap + timerHeight +
+            gap + barHeight + gap + hintHeight;
+        int top = focus.Top + (focus.Height - total) / 2;
+        int cx = focus.Left + focus.Width / 2;
+
+        string label = completed ? "25 分钟专注完成" : "正在专注于";
+        string main = completed ? "起来活动一下" : taskText;
+        TextFormatFlags center = TextFormatFlags.HorizontalCenter |
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
+            TextFormatFlags.NoPrefix;
+
+        Rectangle labelRect = new Rectangle(cx - contentWidth / 2, top,
+            contentWidth, labelHeight);
+        TextRenderer.DrawText(g, label, WidgetFonts.WallLabel, labelRect,
+            completed ? T.Accent : T.Muted,
+            center | TextFormatFlags.SingleLine);
+
+        Rectangle taskRect = new Rectangle(cx - contentWidth / 2,
+            labelRect.Bottom + gap, contentWidth, taskHeight);
+        TextRenderer.DrawText(g, main, WidgetFonts.WallTask, taskRect,
+            completed ? T.Accent : T.Text,
+            center | TextFormatFlags.WordBreak);
+
+        Rectangle timerRect = new Rectangle(cx - contentWidth / 2,
+            taskRect.Bottom + gap, contentWidth, timerHeight);
+        TextRenderer.DrawText(g, FocusVisual.FormatTime(remainingSeconds),
+            WidgetFonts.WallTime, timerRect, T.Accent,
+            center | TextFormatFlags.SingleLine);
+
+        int barWidth = Math.Min(Ui.Px(360), contentWidth - Ui.Px(40));
+        RectangleF track = new RectangleF(cx - barWidth / 2f,
+            timerRect.Bottom + gap, barWidth, barHeight);
+        using (SolidBrush fill = new SolidBrush(Ui.Alpha(T.Border, 190)))
         {
-            g.DrawImageUnscaled(background, 0, 0);
+            Ui.FillRound(g, fill, track, barHeight / 2f);
+        }
+        double fraction = completed
+            ? 0.0
+            : (double)remainingSeconds / FocusSession.TotalSeconds;
+        if (fraction > 0.001)
+        {
+            RectangleF bar = new RectangleF(track.X, track.Y,
+                (float)(track.Width * fraction), track.Height);
+            using (SolidBrush fill = new SolidBrush(T.Accent))
+            {
+                Ui.FillRound(g, fill, bar, barHeight / 2f);
+            }
+        }
+
+        Rectangle hintRect = new Rectangle(cx - contentWidth / 2,
+            (int)Math.Round(track.Bottom) + gap, contentWidth, hintHeight);
+        TextRenderer.DrawText(g, completed
+                ? "打开顶部的「完成」回到专注窗口"
+                : "点顶部 × 结束专注 · 不影响正常使用其他软件",
+            WidgetFonts.WallHint, hintRect,
+            completed ? T.Accent : Ui.Alpha(T.Muted, 210),
+            center | TextFormatFlags.SingleLine);
+
+        base.OnPaint(e);
+    }
+
+    private void DrawBackdrop(Graphics g, Rectangle focus)
+    {
+        using (LinearGradientBrush bg = new LinearGradientBrush(
+            new RectangleF(0, 0, Width, Height),
+            Color.FromArgb(9, 12, 21),
+            Color.FromArgb(17, 26, 46),
+            62f))
+        {
+            g.FillRectangle(bg, ClientRectangle);
+        }
+
+        float cx = focus.Left + focus.Width / 2f;
+        float cy = focus.Top + focus.Height / 2f;
+        float radius = Math.Max(focus.Width, focus.Height) * 0.62f;
+
+        using (GraphicsPath path = new GraphicsPath())
+        {
+            path.AddEllipse(cx - radius, cy - radius, radius * 2f, radius * 2f);
+            using (PathGradientBrush glow = new PathGradientBrush(path))
+            {
+                glow.CenterColor = Ui.Alpha(T.Accent, 30);
+                glow.SurroundColors = new Color[]
+                {
+                    Color.FromArgb(0, T.Accent)
+                };
+                g.FillPath(glow, path);
+            }
+        }
+
+        // 右下角再压一层很淡的暗角，避免大面积纯色显得平。
+        using (GraphicsPath path = new GraphicsPath())
+        {
+            float r = Math.Max(Width, Height) * 0.78f;
+            path.AddEllipse(Width - r * 0.72f, Height - r * 0.72f, r, r);
+            using (PathGradientBrush shade = new PathGradientBrush(path))
+            {
+                shade.CenterColor = Color.FromArgb(38, 0, 0, 0);
+                shade.SurroundColors = new Color[] { Color.FromArgb(0, 0, 0, 0) };
+                g.FillPath(shade, path);
+            }
+        }
+    }
+}
+
+// 顶部提示条：置顶、很窄、不抢焦点；默认整条鼠标穿透，只有右侧的
+// × / 完成按钮能点到，所以不会挡住标题栏或托盘。
+internal sealed class FocusTopBar : Form
+{
+    private readonly WidgetTheme T;
+    private readonly Rectangle focusScreen;
+    private readonly string taskText;
+
+    private RectangleF closeRect;
+    private bool closeHot;
+    private bool closeDown;
+    private int remainingSeconds = FocusSession.TotalSeconds;
+    private bool completed;
+
+    public event EventHandler FinishRequested;
+
+    public FocusTopBar(WidgetTheme theme, Rectangle focusScreen, string task)
+    {
+        T = theme;
+        this.focusScreen = focusScreen;
+        taskText = task == null ? "" : task;
+
+        Text = "专注提示";
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        ShowInTaskbar = false;
+        AutoScaleMode = AutoScaleMode.None;
+        BackColor = T.Surface;
+        DoubleBuffered = true;
+        TopMost = true;
+        KeyPreview = true;
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.UserPaint |
+            ControlStyles.ResizeRedraw,
+            true);
+
+        int width = Math.Min(Ui.Px(470), Math.Max(Ui.Px(260), focusScreen.Width - Ui.Px(64)));
+        int height = Ui.Px(40);
+        Bounds = new Rectangle(
+            focusScreen.Left + (focusScreen.Width - width) / 2,
+            focusScreen.Top + Ui.Px(12), width, height);
+    }
+
+    protected override bool ShowWithoutActivation
+    {
+        get { return true; }
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.ExStyle |= NativeMethods.WS_EX_TOOLWINDOW |
+                NativeMethods.WS_EX_NOACTIVATE;
+            return cp;
+        }
+    }
+
+    public void UpdateTime(int seconds, bool done)
+    {
+        if (seconds < 0) seconds = 0;
+        if (seconds > FocusSession.TotalSeconds) seconds = FocusSession.TotalSeconds;
+        if (remainingSeconds == seconds && completed == done) return;
+        remainingSeconds = seconds;
+        completed = done;
+        LayoutCloseButton();
+        Invalidate();
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        // TopMost 在首次显示时偶尔不生效，显式再置顶一次。
+        NativeMethods.SetWindowPos(Handle, NativeMethods.HwndTopMost,
+            0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE |
+            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+        LayoutCloseButton();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        using (GraphicsPath path = Ui.RoundRect(
+            new RectangleF(0, 0, Width, Height), Height / 2f))
+        {
+            Region = new Region(path);
+        }
+        LayoutCloseButton();
+    }
+
+    private void LayoutCloseButton()
+    {
+        int h = Ui.Px(24);
+        if (completed)
+        {
+            closeRect = new RectangleF(Width - Ui.Px(68), (Height - Ui.Px(28)) / 2f,
+                Ui.Px(58), Ui.Px(28));
         }
         else
         {
-            using (SolidBrush bg = new SolidBrush(T.Bg))
+            closeRect = new RectangleF(Width - h - Ui.Px(8),
+                (Height - h) / 2f, h, h);
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == NativeMethods.WM_NCHITTEST)
+        {
+            int packed = m.LParam.ToInt32();
+            int x = (short)(packed & 0xFFFF);
+            int y = (short)((packed >> 16) & 0xFFFF);
+            Point client = PointToClient(new Point(x, y));
+            if (!closeRect.Contains(client))
             {
-                g.FillRectangle(bg, ClientRectangle);
+                m.Result = new IntPtr(NativeMethods.HTTRANSPARENT);
+                return;
             }
         }
+        base.WndProc(ref m);
+    }
 
-        using (SolidBrush dim = new SolidBrush(Color.FromArgb(150, 5, 8, 6)))
-        {
-            g.FillRectangle(dim, ClientRectangle);
-        }
-
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-
-        for (int i = 5; i >= 1; i--)
-        {
-            RectangleF shadow = card;
-            shadow.Inflate(i * Ui.Px(2), i * Ui.Px(2));
-            shadow.Offset(0f, Ui.Px(3));
-            using (SolidBrush brush = new SolidBrush(Color.FromArgb(10 * i, 0, 0, 0)))
-            {
-                Ui.FillRound(g, brush, shadow, Ui.Px(20) + i);
-            }
-        }
 
         using (SolidBrush fill = new SolidBrush(T.Surface))
         {
-            Ui.FillRound(g, fill, card, Ui.Px(20));
+            g.FillRectangle(fill, ClientRectangle);
         }
-        using (Pen border = new Pen(Ui.Alpha(T.Border, 235), 1f))
+        using (Pen border = new Pen(Ui.Mix(T.Border, T.Accent, 0.42f), 1f))
         {
-            Ui.DrawRound(g, border, card, Ui.Px(20));
+            Ui.DrawRound(g, border,
+                new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), Height / 2f);
         }
 
-        int pillWidth = Ui.Px(78);
-        int pillHeight = Ui.Px(26);
-        RectangleF pill = new RectangleF(card.X + (card.Width - pillWidth) / 2f,
-            card.Y + Ui.Px(22), pillWidth, pillHeight);
-        using (SolidBrush fill = new SolidBrush(T.AccentSoft))
+        int pad = Ui.Px(16);
+        float dot = Math.Max(3f, Ui.Px(4));
+        float dotCx = pad + dot;
+        float dotCy = Height / 2f;
+        using (SolidBrush brush = new SolidBrush(T.Accent))
         {
-            Ui.FillRound(g, fill, pill, pillHeight / 2f);
+            g.FillEllipse(brush, dotCx - dot, dotCy - dot, dot * 2f, dot * 2f);
         }
-        using (Pen border = new Pen(Ui.Mix(T.Border, T.Accent, 0.55f), 1f))
-        {
-            Ui.DrawRound(g, border, pill, pillHeight / 2f);
-        }
-        TextRenderer.DrawText(g, completed ? "已完成" : "专注中", WidgetFonts.OverlaySmall,
-            Rectangle.Round(pill), T.Accent,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+
+        int x = (int)(dotCx + dot) + Ui.Px(8);
+        string label = completed ? "时间到" : "专注中";
+        Size labelSize = TextRenderer.MeasureText(g, label, WidgetFonts.BarLabel,
+            new Size(int.MaxValue, Height), TextFormatFlags.NoPadding |
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        Rectangle labelRect = new Rectangle(x, 0, labelSize.Width + Ui.Px(4), Height);
+        TextRenderer.DrawText(g, label, WidgetFonts.BarLabel, labelRect,
+            completed ? T.Accent : T.Muted,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
             TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
             TextFormatFlags.NoPrefix);
+        x = labelRect.Right + Ui.Px(6);
 
-        int diameter = Ui.Px(180);
-        float cx = card.X + card.Width / 2f;
-        RectangleF ring = new RectangleF(cx - diameter / 2f,
-            card.Y + Ui.Px(58), diameter, diameter);
-        double fraction = completed
-            ? 1.0
-            : (double)remainingSeconds / FocusSession.TotalSeconds;
-        FocusVisual.DrawRing(g, T, ring, fraction,
-            FocusVisual.FormatTime(remainingSeconds), completed);
+        string time = FocusVisual.FormatTime(remainingSeconds);
+        Size timeSize = TextRenderer.MeasureText(g, time, WidgetFonts.BarTime,
+            new Size(int.MaxValue, Height), TextFormatFlags.NoPadding |
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        Rectangle timeRect = new Rectangle(x, 0, timeSize.Width + Ui.Px(4), Height);
+        TextRenderer.DrawText(g, time, WidgetFonts.BarTime, timeRect, T.Accent,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+            TextFormatFlags.NoPrefix);
+        x = timeRect.Right + Ui.Px(10);
 
-        string message = completed
-            ? "25 分钟到了，起来活动一下"
-            : "正在专注于" + taskText;
-        Rectangle taskRect = new Rectangle(
-            (int)card.X + Ui.Px(36),
-            (int)Math.Round(ring.Bottom) + Ui.Px(14),
-            Math.Max(Ui.Px(40), (int)card.Width - Ui.Px(72)),
-            Ui.Px(46));
-        TextRenderer.DrawText(g, message, WidgetFonts.OverlayTask, taskRect,
-            completed ? T.Accent : T.Text,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
-
-        Color buttonColor = buttonDown
-            ? Ui.Mix(T.Accent, T.Bg, 0.28f)
-            : (buttonHot ? Ui.Mix(T.Accent, Color.White, 0.14f) : T.Accent);
-        using (SolidBrush fill = new SolidBrush(buttonColor))
+        string caption = completed ? "25 分钟到了，起来活动一下" : taskText;
+        int textRight = (int)closeRect.Left - Ui.Px(10);
+        if (textRight > x)
         {
-            Ui.FillRound(g, fill, button, button.Height / 2f);
+            Rectangle captionRect = new Rectangle(x, 0, textRight - x, Height);
+            TextRenderer.DrawText(g, caption, WidgetFonts.BarLabel, captionRect,
+                T.Muted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
-        TextRenderer.DrawText(g, completed ? "完成" : "结束专注", WidgetFonts.Action,
-            Rectangle.Round(button), T.Bg,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
-            TextFormatFlags.NoPrefix);
 
-        TextRenderer.DrawText(g, completed ? "按 Esc 关闭" : "按 Esc 结束专注",
-            WidgetFonts.OverlaySmall,
-            new Rectangle((int)card.X, (int)card.Bottom - Ui.Px(26),
-                (int)card.Width, Ui.Px(18)),
-            T.Muted,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
-            TextFormatFlags.NoPrefix);
+        if (completed)
+        {
+            Color fill = closeDown ? Ui.Mix(T.Accent, T.Bg, 0.3f)
+                : (closeHot ? Ui.Mix(T.Accent, Color.White, 0.12f) : T.Accent);
+            using (SolidBrush brush = new SolidBrush(fill))
+            {
+                Ui.FillRound(g, brush, closeRect, closeRect.Height / 2f);
+            }
+            TextRenderer.DrawText(g, "完成", WidgetFonts.BarButton,
+                Rectangle.Round(closeRect), T.Bg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                TextFormatFlags.NoPrefix);
+        }
+        else
+        {
+            if (closeHot || closeDown)
+            {
+                using (SolidBrush brush = new SolidBrush(
+                    closeDown ? Ui.Alpha(T.Accent, 70) : Ui.Alpha(T.Accent, 34)))
+                {
+                    g.FillEllipse(brush, closeRect);
+                }
+            }
+            Color mark = closeHot ? T.Text : T.Muted;
+            using (Pen pen = new Pen(mark, Math.Max(1.4f, 1.5f * Ui.Scale)))
+            {
+                float inset = closeRect.Width * 0.34f;
+                float l = closeRect.Left + inset;
+                float t = closeRect.Top + inset;
+                float r = closeRect.Right - inset;
+                float b = closeRect.Bottom - inset;
+                g.DrawLine(pen, l, t, r, b);
+                g.DrawLine(pen, l, b, r, t);
+            }
+        }
+
         base.OnPaint(e);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        bool hot = button.Contains(e.Location);
-        if (hot != buttonHot)
+        bool hot = closeRect.Contains(e.Location);
+        if (hot != closeHot)
         {
-            buttonHot = hot;
+            closeHot = hot;
             Cursor = hot ? Cursors.Hand : Cursors.Default;
             Invalidate();
         }
@@ -612,9 +859,9 @@ internal sealed class FocusOverlayForm : Form
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (buttonHot)
+        if (closeHot)
         {
-            buttonHot = false;
+            closeHot = false;
             Cursor = Cursors.Default;
             Invalidate();
         }
@@ -622,9 +869,9 @@ internal sealed class FocusOverlayForm : Form
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
-        if (e.Button == MouseButtons.Left && button.Contains(e.Location))
+        if (e.Button == MouseButtons.Left && closeRect.Contains(e.Location))
         {
-            buttonDown = true;
+            closeDown = true;
             Invalidate();
             return;
         }
@@ -635,8 +882,8 @@ internal sealed class FocusOverlayForm : Form
     {
         if (e.Button == MouseButtons.Left)
         {
-            bool onButton = button.Contains(e.Location);
-            buttonDown = false;
+            bool onButton = closeRect.Contains(e.Location);
+            closeDown = false;
             Invalidate();
             if (onButton) RequestFinish();
             return;
@@ -659,63 +906,103 @@ internal sealed class FocusOverlayForm : Form
         EventHandler handler = FinishRequested;
         if (handler != null) handler(this, EventArgs.Empty);
     }
+}
 
-    public static Bitmap CaptureBlurred(Rectangle bounds)
+// 只在“桌面是前台窗口”时接管 Esc：看着专注壁纸按 Esc 可以结束，
+// 在其他软件里按 Esc 仍然交给那个软件，不干扰正常工作。
+internal sealed class DesktopEscapeWatcher : IDisposable
+{
+    private const int WH_KEYBOARD_LL = 13;
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const int VK_ESCAPE = 0x1B;
+
+    private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KBDLLHOOKSTRUCT
     {
-        Bitmap result = null;
-        try
-        {
-            int width = Math.Max(1, bounds.Width);
-            int height = Math.Max(1, bounds.Height);
-            using (Bitmap full = new Bitmap(width, height, PixelFormat.Format32bppArgb))
-            {
-                using (Graphics g = Graphics.FromImage(full))
-                {
-                    g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0,
-                        new Size(width, height), CopyPixelOperation.SourceCopy);
-                }
-
-                int factor = Math.Max(8, Ui.Px(14));
-                int smallWidth = Math.Max(8, width / factor);
-                int smallHeight = Math.Max(8, height / factor);
-                using (Bitmap small = new Bitmap(smallWidth, smallHeight,
-                    PixelFormat.Format32bppArgb))
-                {
-                    using (Graphics g = Graphics.FromImage(small))
-                    {
-                        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                        g.DrawImage(full, new Rectangle(0, 0, smallWidth, smallHeight));
-                    }
-
-                    result = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-                    using (Graphics g = Graphics.FromImage(result))
-                    {
-                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                        g.DrawImage(small, new Rectangle(0, 0, width, height));
-                    }
-                }
-            }
-        }
-        catch
-        {
-            if (result != null)
-            {
-                result.Dispose();
-                result = null;
-            }
-        }
-        return result;
+        public int vkCode;
+        public int scanCode;
+        public int flags;
+        public int time;
+        public IntPtr dwExtraInfo;
     }
 
-    protected override void Dispose(bool disposing)
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn,
+        IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode,
+        IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowThreadProcessId(IntPtr hWnd, out int processId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int maxCount);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandle(string moduleName);
+
+    private readonly HookProc proc;
+    private readonly Action onEscape;
+    private readonly int currentProcessId;
+    private IntPtr hook;
+
+    public DesktopEscapeWatcher(Action onEscape)
     {
-        if (disposing && background != null)
+        this.onEscape = onEscape;
+        proc = Callback;
+        currentProcessId = Process.GetCurrentProcess().Id;
+        hook = SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(null), 0);
+    }
+
+    private IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 &&
+            (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
         {
-            background.Dispose();
+            KBDLLHOOKSTRUCT data = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(
+                lParam, typeof(KBDLLHOOKSTRUCT));
+            if (data.vkCode == VK_ESCAPE && IsDesktopForeground())
+            {
+                if (onEscape != null) onEscape();
+                return (IntPtr)1;
+            }
         }
-        base.Dispose(disposing);
+        return CallNextHookEx(hook, nCode, wParam, lParam);
+    }
+
+    private bool IsDesktopForeground()
+    {
+        IntPtr hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero) return true;
+
+        int pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (pid == currentProcessId) return true;
+
+        StringBuilder name = new StringBuilder(64);
+        GetClassName(hwnd, name, name.Capacity);
+        string cls = name.ToString();
+        return cls == "Progman" || cls == "WorkerW" || cls == "SysListView32";
+    }
+
+    public void Dispose()
+    {
+        if (hook != IntPtr.Zero)
+        {
+            UnhookWindowsHookEx(hook);
+            hook = IntPtr.Zero;
+        }
     }
 }
 
