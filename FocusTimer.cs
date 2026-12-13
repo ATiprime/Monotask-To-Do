@@ -2,10 +2,13 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
 using System.Media;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal static class FocusSession
 {
@@ -418,6 +421,148 @@ internal static class FocusSource
     }
 }
 
+// 把当前桌面壁纸铺满屏幕，再做缩放模糊、压暗和淡蓝色叠加，
+// 生成专注时使用的背景图。每次开始专注时重新生成，换壁纸后自动跟着变。
+internal static class WallpaperBackdrop
+{
+    private const int SPI_GETDESKWALLPAPER = 0x0073;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool SystemParametersInfo(
+        int action, int param, StringBuilder value, int winIni);
+
+    public static string CurrentPath()
+    {
+        try
+        {
+            StringBuilder value = new StringBuilder(1024);
+            if (SystemParametersInfo(SPI_GETDESKWALLPAPER, value.Capacity, value, 0))
+            {
+                string path = value.ToString();
+                if (path.Length > 0 && File.Exists(path)) return path;
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                @"Control Panel\Desktop"))
+            {
+                if (key != null)
+                {
+                    string path = key.GetValue("WallPaper") as string;
+                    if (!string.IsNullOrEmpty(path) && File.Exists(path)) return path;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return "";
+    }
+
+    public static Bitmap Render(Size size, Color tint)
+    {
+        if (size.Width <= 0 || size.Height <= 0) return null;
+        string path = CurrentPath();
+        if (path.Length == 0) return null;
+
+        Bitmap full = null;
+        try
+        {
+            using (Image source = Image.FromFile(path))
+            {
+                full = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+                using (Graphics g = Graphics.FromImage(full))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingMode = CompositingMode.SourceCopy;
+
+                    // 和桌面「填充」一致：按比例放大到铺满，再居中裁掉多余部分。
+                    double scale = Math.Max(
+                        (double)size.Width / source.Width,
+                        (double)size.Height / source.Height);
+                    int width = (int)Math.Ceiling(source.Width * scale);
+                    int height = (int)Math.Ceiling(source.Height * scale);
+                    g.DrawImage(source,
+                        (size.Width - width) / 2,
+                        (size.Height - height) / 2,
+                        width, height);
+                }
+            }
+
+            Blur(full, Math.Max(6, Math.Min(size.Width, size.Height) / 42));
+
+            using (Graphics g = Graphics.FromImage(full))
+            {
+                using (SolidBrush dark = new SolidBrush(Color.FromArgb(180, 5, 8, 14)))
+                {
+                    g.FillRectangle(dark, 0, 0, size.Width, size.Height);
+                }
+                using (SolidBrush blue = new SolidBrush(Color.FromArgb(30, tint)))
+                {
+                    g.FillRectangle(blue, 0, 0, size.Width, size.Height);
+                }
+            }
+
+            return full;
+        }
+        catch
+        {
+            if (full != null) full.Dispose();
+            return null;
+        }
+    }
+
+    private static void Blur(Bitmap target, int factor)
+    {
+        int smallWidth = Math.Max(4, target.Width / factor);
+        int smallHeight = Math.Max(4, target.Height / factor);
+
+        using (Bitmap small = new Bitmap(smallWidth, smallHeight,
+            PixelFormat.Format32bppPArgb))
+        {
+            using (Graphics g = Graphics.FromImage(small))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(target, 0, 0, smallWidth, smallHeight);
+            }
+
+            // 再缩一半又放大回来，消除一次性缩放留下的块状边缘。
+            int tinyWidth = Math.Max(2, smallWidth / 2);
+            int tinyHeight = Math.Max(2, smallHeight / 2);
+            using (Bitmap tiny = new Bitmap(tinyWidth, tinyHeight,
+                PixelFormat.Format32bppPArgb))
+            {
+                using (Graphics g = Graphics.FromImage(tiny))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(small, 0, 0, tinyWidth, tinyHeight);
+                }
+                using (Graphics g = Graphics.FromImage(small))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(tiny, 0, 0, smallWidth, smallHeight);
+                }
+            }
+
+            using (Graphics g = Graphics.FromImage(target))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.DrawImage(small, 0, 0, target.Width, target.Height);
+            }
+        }
+    }
+}
+
 // 桌面壁纸层：铺满整个虚拟屏幕，但始终压在所有普通窗口下面，
 // 也不接收鼠标、不抢焦点，所以用户照常打开别的软件，只是桌面上多了一层专注背景。
 internal sealed class FocusWallpaperForm : Form
@@ -427,6 +572,8 @@ internal sealed class FocusWallpaperForm : Form
     private readonly Rectangle focusScreen;
     private readonly string taskText;
 
+    private Bitmap backdrop;
+    private Size backdropSize;
     private int remainingSeconds = FocusSession.TotalSeconds;
     private bool completed;
 
@@ -574,32 +721,98 @@ internal sealed class FocusWallpaperForm : Form
         base.OnPaint(e);
     }
 
+    private Bitmap Backdrop()
+    {
+        if (backdrop != null && backdropSize == Size) return backdrop;
+        if (backdrop != null)
+        {
+            backdrop.Dispose();
+            backdrop = null;
+        }
+        backdropSize = Size;
+        backdrop = WallpaperBackdrop.Render(Size, T.Accent);
+        return backdrop;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && backdrop != null)
+        {
+            backdrop.Dispose();
+            backdrop = null;
+        }
+        base.Dispose(disposing);
+    }
+
     private void DrawBackdrop(Graphics g, Rectangle focus)
     {
-        using (LinearGradientBrush bg = new LinearGradientBrush(
-            new RectangleF(0, 0, Width, Height),
-            Color.FromArgb(9, 12, 21),
-            Color.FromArgb(17, 26, 46),
-            62f))
-        {
-            g.FillRectangle(bg, ClientRectangle);
-        }
-
+        Bitmap photo = Backdrop();
         float cx = focus.Left + focus.Width / 2f;
         float cy = focus.Top + focus.Height / 2f;
-        float radius = Math.Max(focus.Width, focus.Height) * 0.62f;
 
-        using (GraphicsPath path = new GraphicsPath())
+        if (photo != null)
         {
-            path.AddEllipse(cx - radius, cy - radius, radius * 2f, radius * 2f);
-            using (PathGradientBrush glow = new PathGradientBrush(path))
+            g.DrawImageUnscaled(photo, 0, 0);
+
+            // 中心压暗一圈，让待办和倒计时在照片上也清楚。
+            float shadeRadius = Math.Max(focus.Width, focus.Height) * 0.46f;
+            using (GraphicsPath path = new GraphicsPath())
             {
-                glow.CenterColor = Ui.Alpha(T.Accent, 30);
-                glow.SurroundColors = new Color[]
+                path.AddEllipse(cx - shadeRadius, cy - shadeRadius,
+                    shadeRadius * 2f, shadeRadius * 2f);
+                using (PathGradientBrush shade = new PathGradientBrush(path))
                 {
-                    Color.FromArgb(0, T.Accent)
-                };
-                g.FillPath(glow, path);
+                    shade.CenterColor = Color.FromArgb(104, 3, 6, 12);
+                    shade.SurroundColors = new Color[]
+                    {
+                        Color.FromArgb(0, 3, 6, 12)
+                    };
+                    g.FillPath(shade, path);
+                }
+            }
+
+            // 一点很淡的蓝色柔光，和暗蓝主题呼应。
+            float glowRadius = Math.Max(focus.Width, focus.Height) * 0.64f;
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                path.AddEllipse(cx - glowRadius, cy - glowRadius,
+                    glowRadius * 2f, glowRadius * 2f);
+                using (PathGradientBrush glow = new PathGradientBrush(path))
+                {
+                    glow.CenterColor = Ui.Alpha(T.Accent, 24);
+                    glow.SurroundColors = new Color[]
+                    {
+                        Color.FromArgb(0, T.Accent)
+                    };
+                    g.FillPath(glow, path);
+                }
+            }
+        }
+        else
+        {
+            // 读不到壁纸（或文件损坏）时退回纯色渐变，不影响专注。
+            using (LinearGradientBrush bg = new LinearGradientBrush(
+                new RectangleF(0, 0, Width, Height),
+                Color.FromArgb(9, 12, 21),
+                Color.FromArgb(17, 26, 46),
+                62f))
+            {
+                g.FillRectangle(bg, ClientRectangle);
+            }
+
+            float radius = Math.Max(focus.Width, focus.Height) * 0.62f;
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                path.AddEllipse(cx - radius, cy - radius, radius * 2f, radius * 2f);
+                using (PathGradientBrush glow = new PathGradientBrush(path))
+                {
+                    glow.CenterColor = Ui.Alpha(T.Accent, 30);
+                    glow.SurroundColors = new Color[]
+                    {
+                        Color.FromArgb(0, T.Accent)
+                    };
+                    g.FillPath(glow, path);
+                }
             }
         }
 
