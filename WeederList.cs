@@ -1,584 +1,487 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Globalization;
 using System.IO;
 using System.Windows.Forms;
 
-
 internal sealed class WeederForm : FloatingWidgetForm
 {
-	public WeederForm()
-		: base(WidgetThemes.Weeder, new WidgetStorage("weeder-list"), "除草器", "双击编辑 · 右键发送 · 拖底边调高度")
-	{
-		base.ClientSize = new Size(base.S(364f), base.S(532f));
-		this.list = new TodoListControl(this.T, false, true, true);
-		this.list.MaxTextLength = 240;
-		this.list.EmptyTitle = "没有杂草";
-		this.list.EmptyHint = "添加事项后，勾选并一键清除";
-		this.list.Changed += delegate(object param0, EventArgs param1)
-		{
-			this.OnItemsChanged();
-		};
-		this.list.RowContextRequested += this.ShowItemMenu;
-		base.Controls.Add(this.list);
-		this.action = new ActionButton(this.T);
-		this.action.Label = "暂无已勾选项";
-		this.action.Enabled = false;
-		this.action.Click += delegate(object param0, EventArgs param1)
-		{
-			this.OnAction();
-		};
-		base.Controls.Add(this.action);
-		this.addBar = new AddBar(this.T, "添加事项，回车确认");
-		this.addBar.AddRequested += delegate(object param0, EventArgs param1)
-		{
-			this.AddItem();
-		};
-		base.Controls.Add(this.addBar);
-		this.LayoutChildren();
-		this.undoTimer = new Timer();
-		this.undoTimer.Interval = 5000;
-		this.undoTimer.Tick += delegate(object param0, EventArgs param1)
-		{
-			this.undoTimer.Stop();
-			this.undoItems = null;
-			this.undoCount = 0;
-			this.UpdateChrome();
-		};
-	}
+    private const int QuickListMaxItems = 5;
+    private const int QuickListTextLimit = 120;
+    private const int DefaultClientHeight = 532;
+    private const int MinClientHeight = 292;
 
-	protected override Point GetDefaultLocation()
-	{
-		Rectangle workingArea = Screen.PrimaryScreen.WorkingArea;
-		int num = workingArea.Right - base.Width * 2 - base.S(36f);
-		if (num < workingArea.Left + base.S(20f))
-		{
-			num = workingArea.Left + base.S(20f);
-		}
-		return new Point(num, workingArea.Top + base.S(20f));
-	}
+    private readonly TodoListControl list;
+    private readonly AddBar addBar;
+    private readonly ActionButton action;
+    private readonly WidgetNotice notice;
 
-	protected override void WndProc(ref Message m)
-	{
-		if (m.Msg == 74)
-		{
-			string text;
-			bool flag;
-			DateTime dateTime;
-			if (WidgetBridge.TryReadItem(m, out text, out flag, out dateTime))
-			{
-				m.Result = (IntPtr)this.AcceptFromQuickList(text, flag, dateTime);
-			}
-			else if (WidgetBridge.TryReadTodo(m, out text))
-			{
-				m.Result = (IntPtr)this.AcceptFromQuickList(text, false, DateTime.Today);
-			}
-			else
-			{
-				m.Result = (IntPtr)0;
-			}
-		}
-		else
-		{
-			base.WndProc(ref m);
-		}
-	}
+    private bool resizing;
+    private bool resizeHot;
+    private int resizeStartY;
+    private int resizeStartHeight;
 
-	private int AcceptFromQuickList(string raw, bool done, DateTime added)
-	{
-		string text = ((raw == null) ? "" : raw.Trim());
-		int num;
-		if (text.Length == 0)
-		{
-			num = 0;
-		}
-		else
-		{
-			if (text.Length > 240)
-			{
-				text = text.Substring(0, 240);
-			}
-			this.CancelUndo();
-			this.Storage.Items.Add(new TodoItem(text, done, added));
-			this.UpdateChrome();
-			this.list.RefreshItems(false);
-			this.list.ScrollToEnd();
-			this.Storage.Save();
-			num = 1;
-		}
-		return num;
-	}
+    public WeederForm()
+        : base(WidgetThemes.Weeder, new WidgetStorage("weeder-list"),
+            "除草器", "双击编辑 · 右键发送 · 拖底边调高度")
+    {
+        ClientSize = new Size(S(364), S(DefaultClientHeight));
 
-	protected override void OnStateReady()
-	{
-		if (this.Storage.WindowHeight > 0)
-		{
-			this.ApplyClientHeight(this.Storage.WindowHeight);
-			this.ClampToWorkingArea();
-		}
-		this.list.Items = this.Storage.Items;
-		this.UpdateChrome();
-	}
+        list = new TodoListControl(T, false, true, true);
+        list.MaxTextLength = 240;
+        list.HoverMarquee = true;
+        list.EmptyTitle = "没有杂草";
+        list.EmptyHint = "添加事项后，勾选并一键清除";
+        list.Changed += delegate { OnItemsChanged(); };
+        list.RowContextRequested += ShowItemMenu;
+        Controls.Add(list);
 
-	protected override void OnShown(EventArgs e)
-	{
-		base.OnShown(e);
-		this.addBar.FocusInput();
-	}
+        action = new ActionButton(T);
+        action.Label = "暂无已勾选项";
+        action.Enabled = false;
+        action.Click += delegate { OnAction(); };
+        Controls.Add(action);
 
-	protected override void OnResize(EventArgs e)
-	{
-		base.OnResize(e);
-		this.LayoutChildren();
-	}
+        addBar = new AddBar(T, "添加事项，回车确认");
+        addBar.AddRequested += delegate { AddItem(); };
+        Controls.Add(addBar);
 
-	private void LayoutChildren()
-	{
-		if (this.list != null && this.action != null && this.addBar != null)
-		{
-			int height = base.ClientSize.Height;
-			int num = height - base.S(176f);
-			if (num < base.S(116f))
-			{
-				num = base.S(116f);
-			}
-			this.list.SetBounds(base.S(12f), base.S(64f), base.S(340f), num);
-			this.action.SetBounds(base.S(12f), height - base.S(104f), base.S(340f), base.S(40f));
-			this.addBar.SetBounds(base.S(12f), height - base.S(56f), base.S(340f), base.S(46f));
-		}
-	}
+        notice = new WidgetNotice(T);
+        notice.Dismissed += delegate { addBar.FocusInput(); };
+        Controls.Add(notice);
 
-	private int MaxClientHeight
-	{
-		get
-		{
-			Rectangle workingArea = Screen.FromControl(this).WorkingArea;
-			int num = workingArea.Bottom - base.Top;
-			if (num > workingArea.Height)
-			{
-				num = workingArea.Height;
-			}
-			int num2 = base.S(292f);
-			if (num < num2)
-			{
-				num = num2;
-			}
-			return num;
-		}
-	}
+        list.ValidateText = delegate(int index, string text)
+        {
+            if (HasDuplicate(text, index))
+            {
+                ShowDuplicateNotice();
+                return false;
+            }
+            return true;
+        };
 
-	private void ApplyClientHeight(int value)
-	{
-		int num = base.S(292f);
-		int maxClientHeight = this.MaxClientHeight;
-		if (value < num)
-		{
-			value = num;
-		}
-		if (value > maxClientHeight)
-		{
-			value = maxClientHeight;
-		}
-		if (base.ClientSize.Height != value)
-		{
-			base.ClientSize = new Size(base.ClientSize.Width, value);
-		}
-	}
+        LayoutChildren();
+    }
 
-	private void ClampToWorkingArea()
-	{
-		Rectangle workingArea = Screen.FromControl(this).WorkingArea;
-		if (base.Bottom > workingArea.Bottom)
-		{
-			base.Top = workingArea.Bottom - base.Height;
-		}
-		if (base.Top < workingArea.Top)
-		{
-			base.Top = workingArea.Top;
-		}
-	}
+    protected override Point GetDefaultLocation()
+    {
+        Rectangle area = Screen.PrimaryScreen.WorkingArea;
+        int x = area.Right - Width * 2 - S(36);
+        if (x < area.Left + S(20)) x = area.Left + S(20);
+        return new Point(x, area.Top + S(20));
+    }
 
-	private bool IsResizeHit(Point point)
-	{
-		return point.Y >= base.ClientSize.Height - base.S(12f);
-	}
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WidgetBridge.WmCopyData)
+        {
+            string text;
+            bool done;
+            DateTime added;
+            if (WidgetBridge.TryReadItem(m, out text, out done, out added))
+            {
+                m.Result = (IntPtr)AcceptFromQuickList(text, done, added);
+                return;
+            }
+            if (WidgetBridge.TryReadTodo(m, out text))
+            {
+                m.Result = (IntPtr)AcceptFromQuickList(text, false, DateTime.Today);
+                return;
+            }
+            m.Result = (IntPtr)WidgetBridge.ResultError;
+            return;
+        }
+        base.WndProc(ref m);
+    }
 
-	protected override void OnMouseMove(MouseEventArgs e)
-	{
-		base.OnMouseMove(e);
-		if (this.resizing)
-		{
-			int num = this.resizeStartHeight + (Cursor.Position.Y - this.resizeStartY);
-			this.ApplyClientHeight(num);
-			base.Invalidate();
-		}
-		else
-		{
-			bool flag = this.IsResizeHit(e.Location);
-			if (flag != this.resizeHot)
-			{
-				this.resizeHot = flag;
-				this.Cursor = (flag ? Cursors.SizeNS : Cursors.Default);
-				base.Invalidate();
-			}
-		}
-	}
+    // 快捷清单跨天转入时通过 WM_COPYDATA 交到这里，由除草器自己写盘并刷新界面。
+    private int AcceptFromQuickList(string raw, bool done, DateTime added)
+    {
+        string text = raw == null ? "" : raw.Trim();
+        if (text.Length == 0) return WidgetBridge.ResultError;
+        if (text.Length > 240) text = text.Substring(0, 240);
 
-	protected override void OnMouseLeave(EventArgs e)
-	{
-		base.OnMouseLeave(e);
-		if (!this.resizing)
-		{
-			if (this.resizeHot)
-			{
-				this.resizeHot = false;
-				this.Cursor = Cursors.Default;
-				base.Invalidate();
-			}
-		}
-	}
+        Storage.Items.Add(new TodoItem(text, done, added));
+        UpdateChrome();
+        list.RefreshItems(false);
+        list.ScrollToEnd();
+        Storage.Save();
+        return WidgetBridge.ResultOk;
+    }
 
-	protected override void OnMouseDown(MouseEventArgs e)
-	{
-		if (e.Button == MouseButtons.Left && this.IsResizeHit(e.Location))
-		{
-			this.list.CommitEdit();
-			this.resizing = true;
-			this.resizeHot = true;
-			this.resizeStartY = Cursor.Position.Y;
-			this.resizeStartHeight = base.ClientSize.Height;
-			base.Capture = true;
-			this.Cursor = Cursors.SizeNS;
-			base.Invalidate();
-		}
-		else
-		{
-			base.OnMouseDown(e);
-		}
-	}
+    protected override void OnStateReady()
+    {
+        if (Storage.WindowHeight > 0)
+        {
+            ApplyClientHeight(Storage.WindowHeight);
+            ClampToWorkingArea();
+        }
+        list.Items = Storage.Items;
+        if (Storage.ScrollOffset > 0) list.ScrollOffset = Storage.ScrollOffset;
+        UpdateChrome();
+    }
 
-	protected override void OnMouseUp(MouseEventArgs e)
-	{
-		if (this.resizing)
-		{
-			this.resizing = false;
-			base.Capture = false;
-			this.resizeHot = this.IsResizeHit(e.Location);
-			this.Cursor = (this.resizeHot ? Cursors.SizeNS : Cursors.Default);
-			this.Storage.WindowHeight = base.ClientSize.Height;
-			base.Persist();
-			base.Invalidate();
-		}
-		else
-		{
-			base.OnMouseUp(e);
-		}
-	}
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        addBar.FocusInput();
+    }
 
-	protected override void OnPaint(PaintEventArgs e)
-	{
-		base.OnPaint(e);
-		Graphics graphics = e.Graphics;
-		graphics.SmoothingMode = SmoothingMode.AntiAlias;
-		int num = base.ClientSize.Width / 2;
-		int num2 = base.ClientSize.Height - base.S(4f);
-		int num3 = base.S(10f);
-		Color color = ((this.resizeHot || this.resizing) ? this.T.Accent : Ui.Alpha(this.T.Muted, 105));
-		using (Pen pen = new Pen(color, Math.Max(1.1f, 1.3f * Ui.Scale)))
-		{
-			pen.StartCap = LineCap.Round;
-			pen.EndCap = LineCap.Round;
-			graphics.DrawLine(pen, num - num3, num2, num + num3, num2);
-			graphics.DrawLine(pen, num - Ui.Px(5f), num2 - Ui.Px(3f), num + Ui.Px(5f), num2 - Ui.Px(3f));
-		}
-	}
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        LayoutChildren();
+    }
 
-	protected override void OnFormClosing(FormClosingEventArgs e)
-	{
-		this.undoTimer.Stop();
-		this.undoTimer.Dispose();
-		this.Storage.WindowHeight = base.ClientSize.Height;
-		this.Storage.Save();
-		base.OnFormClosing(e);
-	}
+    private void LayoutChildren()
+    {
+        if (list == null || action == null || addBar == null) return;
 
-	private void AddItem()
-	{
-		string inputText = this.addBar.InputText;
-		string text = ((inputText == null) ? "" : inputText.Trim());
-		if (text.Length != 0)
-		{
-			if (text.Length > 240)
-			{
-				text = text.Substring(0, 240);
-			}
-			this.CancelUndo();
-			this.Storage.Items.Add(new TodoItem(text, false));
-			this.addBar.ClearInput();
-			this.UpdateChrome();
-			this.list.ScrollToEnd();
-			this.Storage.Save();
-			this.addBar.FocusInput();
-		}
-	}
+        int height = ClientSize.Height;
+        int listHeight = height - S(176);
+        if (listHeight < S(116)) listHeight = S(116);
 
-	private void ShowItemMenu(int index, Point location)
-	{
-		if (index >= 0 && index < this.Storage.Items.Count)
-		{
-			TodoItem item = this.Storage.Items[index];
-			ContextMenuStrip contextMenuStrip = WidgetMenu.Create(this.T);
-			ToolStripMenuItem toolStripMenuItem = WidgetMenu.CreateItem(this.T, "发送到快捷清单", false);
-			toolStripMenuItem.Click += delegate(object param0, EventArgs param1)
-			{
-				this.SendToQuickList(item);
-			};
-			contextMenuStrip.Items.Add(toolStripMenuItem);
-			contextMenuStrip.Show(this.list, location);
-		}
-	}
+        list.SetBounds(S(12), S(64), S(340), listHeight);
+        action.SetBounds(S(12), height - S(104), S(340), S(40));
+        addBar.SetBounds(S(12), height - S(56), S(340), S(46));
+    }
 
-	private void SendToQuickList(TodoItem item)
-	{
-		if (item != null && this.Storage.Items.IndexOf(item) >= 0)
-		{
-			IntPtr intPtr = WidgetBridge.FindWindowByTitle("快捷清单");
-			if (intPtr != IntPtr.Zero)
-			{
-				int num = WidgetBridge.SendTodo(intPtr, item.Text);
-				if (num == 2)
-				{
-					this.ShowQuickListFull();
-					return;
-				}
-				if (num != 1)
-				{
-					MessageBox.Show("没能发送到快捷清单，请稍后重试。", "发送失败", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
-					return;
-				}
-			}
-			else
-			{
-				WidgetStorage widgetStorage = new WidgetStorage("quick-list");
-				widgetStorage.Load();
-				if (widgetStorage.Items.Count >= 5)
-				{
-					this.ShowQuickListFull();
-					return;
-				}
-				string text = ((item.Text == null) ? "" : item.Text.Trim());
-				if (text.Length == 0)
-				{
-					return;
-				}
-				if (text.Length > 120)
-				{
-					text = text.Substring(0, 120);
-				}
-				widgetStorage.Items.Add(new TodoItem(text, false));
-				widgetStorage.Save();
-				WeederForm.LaunchQuickList();
-			}
-			this.RemoveItem(item);
-		}
-	}
+    private int MaxClientHeight
+    {
+        get
+        {
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int max = area.Bottom - Top;
+            if (max > area.Height) max = area.Height;
+            int minimum = S(MinClientHeight);
+            if (max < minimum) max = minimum;
+            return max;
+        }
+    }
 
-	private void RemoveItem(TodoItem item)
-	{
-		int num = this.Storage.Items.IndexOf(item);
-		if (num >= 0)
-		{
-			this.CancelUndo();
-			this.Storage.Items.RemoveAt(num);
-			this.list.RefreshItems(false);
-			this.UpdateChrome();
-			this.Storage.Save();
-			this.addBar.FocusInput();
-		}
-	}
+    private void ApplyClientHeight(int value)
+    {
+        int minimum = S(MinClientHeight);
+        int maximum = MaxClientHeight;
+        if (value < minimum) value = minimum;
+        if (value > maximum) value = maximum;
+        if (ClientSize.Height == value) return;
+        ClientSize = new Size(ClientSize.Width, value);
+    }
 
-	private void ShowQuickListFull()
-	{
-		MessageBox.Show("快捷清单已经有 5 项了，先完成或删除一项再发送。", "快捷清单已满", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
-	}
+    private void ClampToWorkingArea()
+    {
+        Rectangle area = Screen.FromControl(this).WorkingArea;
+        if (Bottom > area.Bottom) Top = area.Bottom - Height;
+        if (Top < area.Top) Top = area.Top;
+    }
 
-	private static void LaunchQuickList()
-	{
-		try
-		{
-			string directoryName = Path.GetDirectoryName(Application.ExecutablePath);
-			if (!string.IsNullOrEmpty(directoryName))
-			{
-				string text = Path.Combine(directoryName, "QuickList.exe");
-				if (File.Exists(text))
-				{
-					Process.Start(text);
-				}
-			}
-		}
-		catch
-		{
-		}
-	}
+    private bool IsResizeHit(Point point)
+    {
+        return point.Y >= ClientSize.Height - S(12);
+    }
 
-	private void OnItemsChanged()
-	{
-		this.CancelUndo();
-		this.UpdateChrome();
-		this.Storage.Save();
-	}
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
 
-	private void OnAction()
-	{
-		if (this.undoItems != null)
-		{
-			this.UndoClear();
-		}
-		else
-		{
-			this.ClearChecked();
-		}
-	}
+        if (resizing)
+        {
+            int target = resizeStartHeight + (Cursor.Position.Y - resizeStartY);
+            ApplyClientHeight(target);
+            Invalidate();
+            return;
+        }
 
-	private void ClearChecked()
-	{
-		int num = this.CountChecked();
-		if (num != 0)
-		{
-			this.undoItems = new List<TodoItem>();
-			for (int i = 0; i < this.Storage.Items.Count; i++)
-			{
-				this.undoItems.Add(this.Storage.Items[i].Clone());
-			}
-			this.undoCount = num;
-			this.Storage.Items.RemoveAll((TodoItem item) => item.Done);
-			this.undoTimer.Stop();
-			this.undoTimer.Start();
-			this.list.RefreshItems(true);
-			this.UpdateChrome();
-			this.Storage.Save();
-			this.addBar.FocusInput();
-		}
-	}
+        bool hot = IsResizeHit(e.Location);
+        if (hot != resizeHot)
+        {
+            resizeHot = hot;
+            Cursor = hot ? Cursors.SizeNS : Cursors.Default;
+            Invalidate();
+        }
+    }
 
-	private void UndoClear()
-	{
-		if (this.undoItems != null)
-		{
-			this.Storage.Items.Clear();
-			for (int i = 0; i < this.undoItems.Count; i++)
-			{
-				this.Storage.Items.Add(this.undoItems[i].Clone());
-			}
-			this.undoItems = null;
-			this.undoCount = 0;
-			this.undoTimer.Stop();
-			this.list.RefreshItems(true);
-			this.UpdateChrome();
-			this.Storage.Save();
-			this.addBar.FocusInput();
-		}
-	}
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (resizing) return;
+        if (resizeHot)
+        {
+            resizeHot = false;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+    }
 
-	private void CancelUndo()
-	{
-		if (this.undoItems != null)
-		{
-			this.undoItems = null;
-			this.undoCount = 0;
-			this.undoTimer.Stop();
-		}
-	}
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left && IsResizeHit(e.Location))
+        {
+            list.CommitEdit();
+            resizing = true;
+            resizeHot = true;
+            resizeStartY = Cursor.Position.Y;
+            resizeStartHeight = ClientSize.Height;
+            Capture = true;
+            Cursor = Cursors.SizeNS;
+            Invalidate();
+            return;
+        }
+        base.OnMouseDown(e);
+    }
 
-	private int CountChecked()
-	{
-		int num = 0;
-		for (int i = 0; i < this.Storage.Items.Count; i++)
-		{
-			if (this.Storage.Items[i].Done)
-			{
-				num++;
-			}
-		}
-		return num;
-	}
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (resizing)
+        {
+            resizing = false;
+            Capture = false;
+            resizeHot = IsResizeHit(e.Location);
+            Cursor = resizeHot ? Cursors.SizeNS : Cursors.Default;
+            Storage.WindowHeight = ClientSize.Height;
+            Persist();
+            Invalidate();
+            return;
+        }
+        base.OnMouseUp(e);
+    }
 
-	private void UpdateChrome()
-	{
-		int count = this.Storage.Items.Count;
-		int num = this.CountChecked();
-		this.Header.CountText = count + " 项";
-		if (this.undoItems != null)
-		{
-			this.action.Label = "已清除 " + this.undoCount + " 项 · 点此撤回";
-			this.action.Enabled = true;
-		}
-		else if (num > 0)
-		{
-			this.action.Label = "一键清除已勾选 · " + num;
-			this.action.Enabled = true;
-		}
-		else
-		{
-			this.action.Label = "暂无已勾选项";
-			this.action.Enabled = false;
-		}
-		this.addBar.SetCue("添加事项，回车确认");
-		this.addBar.CanAdd = true;
-	}
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
 
-	private const int QuickListMaxItems = 5;
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        int cx = ClientSize.Width / 2;
+        int y = ClientSize.Height - S(4);
+        int half = S(10);
+        Color color = (resizeHot || resizing)
+            ? T.Accent
+            : Ui.Alpha(T.Muted, 105);
+        using (Pen pen = new Pen(color, Math.Max(1.1f, 1.3f * Ui.Scale)))
+        {
+            pen.StartCap = LineCap.Round;
+            pen.EndCap = LineCap.Round;
+            g.DrawLine(pen, cx - half, y, cx + half, y);
+            g.DrawLine(pen, cx - Ui.Px(5), y - Ui.Px(3),
+                cx + Ui.Px(5), y - Ui.Px(3));
+        }
+    }
 
-	private const int QuickListTextLimit = 120;
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        Storage.WindowHeight = ClientSize.Height;
+        Storage.ScrollOffset = list.ScrollOffset;
+        Storage.Save();
+        base.OnFormClosing(e);
+    }
 
-	private const int DefaultClientHeight = 532;
+    private void AddItem()
+    {
+        string raw = addBar.InputText;
+        string text = raw == null ? "" : raw.Trim();
+        if (text.Length == 0) return;
+        if (text.Length > 240) text = text.Substring(0, 240);
+        if (HasDuplicate(text, -1))
+        {
+            ShowDuplicateNotice();
+            return;
+        }
 
-	private const int MinClientHeight = 292;
+        Storage.Items.Add(new TodoItem(text, false));
+        addBar.ClearInput();
+        UpdateChrome();
+        list.ScrollToEnd();
+        Storage.Save();
+        addBar.FocusInput();
+    }
 
-	private readonly TodoListControl list;
+    private void ShowDuplicateNotice()
+    {
+        notice.ShowNotice("已有相同待办哦", this);
+    }
 
-	private readonly AddBar addBar;
+    private bool HasDuplicate(string text, int exceptIndex)
+    {
+        for (int i = 0; i < Storage.Items.Count; i++)
+        {
+            if (i == exceptIndex) continue;
+            string existing = Storage.Items[i].Text;
+            if (existing != null &&
+                string.Equals(existing.Trim(), text, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
-	private readonly ActionButton action;
+    private void ShowItemMenu(int index, Point location)
+    {
+        if (index < 0 || index >= Storage.Items.Count) return;
+        TodoItem item = Storage.Items[index];
 
-	private readonly Timer undoTimer;
+        ContextMenuStrip menu = WidgetMenu.Create(T);
+        ToolStripMenuItem send = WidgetMenu.CreateItem(T, "发送到快捷清单", false);
+        send.Click += delegate { SendToQuickList(item); };
+        menu.Items.Add(send);
 
-	private List<TodoItem> undoItems;
+        menu.Show(list, location);
+    }
 
-	private int undoCount;
+    private void SendToQuickList(TodoItem item)
+    {
+        if (item == null || Storage.Items.IndexOf(item) < 0) return;
 
-	private bool resizing;
+        IntPtr target = WidgetBridge.FindWindowByTitle("快捷清单");
+        if (target != IntPtr.Zero)
+        {
+            int result = WidgetBridge.SendTodo(target, item.Text);
+            if (result == WidgetBridge.ResultFull)
+            {
+                ShowQuickListFull();
+                return;
+            }
+            if (result != WidgetBridge.ResultOk)
+            {
+                MessageBox.Show("没能发送到快捷清单，请稍后重试。",
+                    "发送失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+        }
+        else
+        {
+            // 快捷清单没在运行时没有进程会回写这份数据，直接写入再启动它。
+            WidgetStorage quick = new WidgetStorage("quick-list");
+            quick.Load();
+            if (quick.Items.Count >= QuickListMaxItems)
+            {
+                ShowQuickListFull();
+                return;
+            }
+            string text = item.Text == null ? "" : item.Text.Trim();
+            if (text.Length == 0) return;
+            if (text.Length > QuickListTextLimit)
+            {
+                text = text.Substring(0, QuickListTextLimit);
+            }
+            quick.Items.Add(new TodoItem(text, false));
+            quick.AddedTotal++;
+            quick.Save();
+            LaunchQuickList();
+        }
 
-	private bool resizeHot;
+        RemoveItem(item);
+    }
 
-	private int resizeStartY;
+    private void RemoveItem(TodoItem item)
+    {
+        int index = Storage.Items.IndexOf(item);
+        if (index < 0) return;
+        Storage.Items.RemoveAt(index);
+        list.RefreshItems(false);
+        UpdateChrome();
+        Storage.Save();
+        addBar.FocusInput();
+    }
 
-	private int resizeStartHeight;
+    private void ShowQuickListFull()
+    {
+        MessageBox.Show("快捷清单已经有 5 项了，先完成或删除一项再发送。",
+            "快捷清单已满", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private static void LaunchQuickList()
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(Application.ExecutablePath);
+            if (string.IsNullOrEmpty(dir)) return;
+            string exe = Path.Combine(dir, "QuickList.exe");
+            if (File.Exists(exe)) Process.Start(exe);
+        }
+        catch
+        {
+        }
+    }
+
+    private void OnItemsChanged()
+    {
+        UpdateChrome();
+        Storage.Save();
+    }
+
+    private void OnAction()
+    {
+        ClearChecked();
+    }
+
+    private void ClearChecked()
+    {
+        int checkedCount = CountChecked();
+        if (checkedCount == 0) return;
+
+        Storage.Items.RemoveAll(delegate(TodoItem item) { return item.Done; });
+
+        list.RefreshItems(true);
+        UpdateChrome();
+        Storage.Save();
+        addBar.FocusInput();
+    }
+
+    private int CountChecked()
+    {
+        int count = 0;
+        for (int i = 0; i < Storage.Items.Count; i++)
+        {
+            if (Storage.Items[i].Done) count++;
+        }
+        return count;
+    }
+
+    private void UpdateChrome()
+    {
+        int total = Storage.Items.Count;
+        int checkedCount = CountChecked();
+        Header.CountText = total + " 项";
+
+        if (checkedCount > 0)
+        {
+            action.Label = "一键清除已勾选 · " + checkedCount;
+            action.Enabled = true;
+        }
+        else
+        {
+            action.Label = "暂无已勾选项";
+            action.Enabled = false;
+        }
+
+        addBar.SetCue("添加事项，回车确认");
+        addBar.CanAdd = true;
+    }
 }
-
 
 internal static class WeederListProgram
 {
-	[STAThread]
-	private static void Main()
-	{
-		try
-		{
-			NativeMethods.SetProcessDPIAware();
-			if (AppBootstrap.Claim("FloatingWeederListWidget_v1", "除草器"))
-			{
-				Application.EnableVisualStyles();
-				Application.SetCompatibleTextRenderingDefault(false);
-				Ui.Init();
-				Application.Run(new WeederForm());
-			}
-		}
-		catch (Exception ex)
-		{
-			MessageBox.Show("除草器启动失败：\r\n" + ex.Message, "除草器", MessageBoxButtons.OK, MessageBoxIcon.Hand);
-		}
-	}
+    [STAThread]
+    private static void Main()
+    {
+        try
+        {
+            NativeMethods.SetProcessDPIAware();
+            if (!AppBootstrap.Claim("FloatingWeederListWidget_v1", "除草器")) return;
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Ui.Init();
+            Application.Run(new WeederForm());
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("除草器启动失败：\r\n" + ex.Message,
+                "除草器", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
 }

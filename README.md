@@ -6,7 +6,7 @@
 
 | 平台 | 版本 | 下载 |
 | --- | --- | --- |
-| Windows 桌面端 | 1.2 测试版 | [desktop-v1.2](https://github.com/ATiprime/Monotask-To-Do/releases/tag/desktop-v1.2) |
+| Windows 桌面端 | 1.2 正式版 | [desktop-v1.2](https://github.com/ATiprime/Monotask-To-Do/releases/tag/desktop-v1.2) |
 | Android 手机端 | 1.1 测试版 | [android-v1.1](https://github.com/ATiprime/Monotask-To-Do/releases/tag/android-v1.1) |
 
 - 手机网页版入口：https://atiprime.github.io/Monotask-To-Do/
@@ -31,6 +31,12 @@
 - 快捷清单跨天自动转入除草器，保留勾选状态和原添加日期。
 - 双击待办编辑：回车保存、Esc 取消、点其它地方保存。
 - 快捷清单底部提示「任务分解到半个小时内完成」。
+- 快捷清单底部显示「累计添加 N 项」，记录从 1.2 起累计添加过的待办数；旧清单升级时以现有项数作为起点。
+- 除草器关闭时记住列表滚动位置，下次打开回到上次看到的地方。
+- 除草器里被省略号截断的长待办，鼠标悬停时文字自动来回滚动显示完整内容。
+- 添加或编辑待办时检查重复文字，重复时在窗口内弹窗提示「已有相同待办哦」。
+- 除草器一键清除已勾选后直接生效，不再提供撤回。
+- 专注计时器 `FocusTimer.exe`：点击「开始专注」进入 25 分钟倒计时，并在整个屏幕显示虚化背景和「正在专注于XX」，XX 为快捷清单从上到下第一条待办；按 Esc 或点击「结束专注」返回，结束后提示休息。
 
 ### 手机端 1.1
 
@@ -43,7 +49,7 @@
 
 ## 目录结构
 
-- `WidgetCore.cs`、`QuickList.cs`、`WeederList.cs`：Windows C# WinForms 桌面端 1.2 源码。
+- `WidgetCore.cs`、`QuickList.cs`、`WeederList.cs`、`FocusTimer.cs`：Windows C# WinForms 桌面端 1.2 源码。
 - `android/src/`、`android/web/`、`android/res/`：Android 1.1 外壳、JS Bridge、ContentProvider 与前端源码。
 - `android/build-apks.ps1`：Android APK 构建脚本。
 - `docs/`：手机端 PWA 源码，包含两个独立应用和共享数据层。
