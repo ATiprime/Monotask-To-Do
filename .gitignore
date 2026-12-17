@@ -1,4 +1,5 @@
 *.exe
+*.bak*
 *.zip
 *.log
 bin/
